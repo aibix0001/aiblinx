@@ -50,6 +50,7 @@ from discover_app.pipeline.miniflux_key import ensure_miniflux_token
 from discover_app.pipeline.output import render_markdown
 from discover_app.pipeline.profile import rebuild_profile
 from discover_app.pipeline.rank import build_feed, mmr_select
+from discover_app.pipeline.readable import check_page as _check_page
 from discover_app.topics import IAB_TIER1, list_topics, selected_topics, set_topic
 from discover_app.urls import norm_url
 
@@ -88,12 +89,18 @@ def _pages_readable(monkeypatch):
     """Feed builds check each story's page; tests never fetch one, and every
     page counts as readable unless a test says otherwise."""
     from discover_app import article
-    from discover_app.pipeline import readable
+    from discover_app.pipeline import originals, readable
 
     async def readable_page(settings, url, title, llm):
         return readable.PageCheck(True, None)
 
     monkeypatch.setattr(readable, "check_page", readable_page)
+
+    async def no_page(settings, url, title, llm):
+        return None  # no test fetches a story's page to look for its original
+
+    monkeypatch.setattr(originals, "_page", no_page)
+
     article._cache.clear()
 
     async def judged_article(llm, title, text):
@@ -2325,7 +2332,7 @@ def test_reader_page_has_actions_and_records_nothing(tmp_path, monkeypatch):
 
     settings, client = _reader_app(tmp_path, monkeypatch)
 
-    async def fake_fetch(url, timeout_s):
+    async def fake_fetch(url, timeout_s, proxy=None):
         assert url == "https://ex.com/a"
         return _ARTICLE.encode()
 
@@ -2402,14 +2409,14 @@ def test_reader_falls_back_to_the_original(tmp_path, monkeypatch):
 
     _, client = _reader_app(tmp_path, monkeypatch)
 
-    async def no_page(url, timeout_s):
+    async def no_page(url, timeout_s, proxy=None):
         return None
 
     monkeypatch.setattr("discover_app.article.load_html", no_page)
     resp = client.get("/read/1")
     assert resp.status_code == 302 and resp.headers["location"] == "https://ex.com/a"
 
-    async def teaser(url, timeout_s):
+    async def teaser(url, timeout_s, proxy=None):
         return b"<html><body><p>Subscribe to keep reading.</p></body></html>"
 
     monkeypatch.setattr("discover_app.article.load_html", teaser)
@@ -3373,7 +3380,7 @@ def test_find_video_sources():
 def test_reader_redirects_at_once_when_the_build_found_no_article(tmp_path, monkeypatch):
     settings, client = _reader_app(tmp_path, monkeypatch)
 
-    async def no_fetch(url, timeout_s):
+    async def no_fetch(url, timeout_s, proxy=None):
         raise AssertionError("a page checked unreadable is not fetched again")
 
     monkeypatch.setattr("discover_app.article.load_html", no_fetch)
@@ -3381,6 +3388,37 @@ def test_reader_redirects_at_once_when_the_build_found_no_article(tmp_path, monk
         conn.execute("INSERT INTO page_checks(candidate_id, readable) VALUES(1, 0)")
     resp = client.get("/read/1")
     assert resp.status_code == 302 and resp.headers["location"] == "https://ex.com/a"
+
+
+def test_reader_redirects_at_once_when_the_preparation_found_no_article(tmp_path, monkeypatch):
+    # the build could not load the page (a bot wall while the proxy is down):
+    # nothing is known, so there is no page_checks row, only the empty article
+    settings, client = _reader_app(tmp_path, monkeypatch)
+
+    async def no_fetch(url, timeout_s, proxy=None):
+        raise AssertionError("a page the preparation got nothing from is not fetched again")
+
+    monkeypatch.setattr("discover_app.article.load_html", no_fetch)
+    with connection(settings) as conn:
+        conn.execute("INSERT INTO articles(candidate_id) VALUES(1)")
+    resp = client.get("/read/1")
+    assert resp.status_code == 302 and resp.headers["location"] == "https://ex.com/a"
+
+
+def test_reader_plays_a_prepared_video_page(tmp_path, monkeypatch):
+    # prepared without a body, but the build's check found a page to show
+    settings, client = _reader_app(tmp_path, monkeypatch)
+    ld = '{"@type": "VideoObject", "contentUrl": "https://cdn.ex/v.mp4"}'
+
+    async def video_page(url, timeout_s, proxy=None):
+        return _video_page(ld)
+
+    monkeypatch.setattr("discover_app.article.load_html", video_page)
+    with connection(settings) as conn:
+        conn.execute("INSERT INTO articles(candidate_id) VALUES(1)")
+        conn.execute("INSERT INTO page_checks(candidate_id, readable) VALUES(1, 1)")
+    resp = client.get("/read/1")
+    assert resp.status_code == 200 and 'src="https://cdn.ex/v.mp4"' in resp.text
 
 
 def test_reader_plays_video_pages(tmp_path, monkeypatch):
@@ -3391,7 +3429,7 @@ def test_reader_plays_video_pages(tmp_path, monkeypatch):
         '"thumbnailUrl": "https://img.ex/p.jpg", "description": "An article", "duration": "PT59S"}'
     )
 
-    async def video_page(url, timeout_s):
+    async def video_page(url, timeout_s, proxy=None):
         return _video_page(ld)
 
     monkeypatch.setattr("discover_app.article.load_html", video_page)
@@ -4112,7 +4150,7 @@ async def test_prepare_articles_translates_each_served_item_once(tmp_path, monke
     init_db(settings)
     _served(settings)
 
-    async def fake_fetch(url, timeout_s):
+    async def fake_fetch(url, timeout_s, proxy=None):
         return _EN_ARTICLE.encode()
 
     monkeypatch.setattr("discover_app.article.load_html", fake_fetch)
@@ -4138,7 +4176,7 @@ async def test_prepare_articles_keeps_the_original_when_translation_fails(tmp_pa
     init_db(settings)
     _served(settings)
 
-    async def fake_fetch(url, timeout_s):
+    async def fake_fetch(url, timeout_s, proxy=None):
         return _EN_ARTICLE.encode()
 
     monkeypatch.setattr("discover_app.article.load_html", fake_fetch)
@@ -4152,7 +4190,7 @@ def test_reader_serves_the_prepared_article_with_a_language_toggle(tmp_path, mon
 
     settings, client = _reader_app(tmp_path, monkeypatch)
 
-    async def no_fetch(url, timeout_s):
+    async def no_fetch(url, timeout_s, proxy=None):
         raise AssertionError("a prepared article is not fetched again")
 
     monkeypatch.setattr("discover_app.article.load_html", no_fetch)
@@ -4975,6 +5013,286 @@ def test_reader_chat_is_kept_on_the_device_and_resumed():
     assert "restoreChat();" in page
 
 
+# --- reader chat memory ---
+
+
+class _ChatMemory:
+    """memory-alpha as the chat sees it: recall returns ``notes``; writes are kept."""
+
+    def __init__(self, notes=(), fail=False) -> None:
+        self.notes = list(notes)
+        self.fail = fail
+        self.queries: list[str] = []
+        self.added: list[tuple[str, str, list[str]]] = []
+        self.updated: list[tuple[str, str]] = []
+        self.deleted: list[str] = []
+
+    def _check(self) -> None:
+        from discover_app.clients.memory import MemoryUnavailable
+
+        if self.fail:
+            raise MemoryUnavailable("down")
+
+    async def search(self, query, limit):
+        self.queries.append(query)
+        self._check()
+        return self.notes[:limit]
+
+    async def add(self, content, memory_class, tags):
+        self._check()
+        self.added.append((content, memory_class, tags))
+        return f"m{len(self.added)}"
+
+    async def update(self, memory_id, content):
+        self._check()
+        self.updated.append((memory_id, content))
+
+    async def delete(self, memory_id):
+        self._check()
+        self.deleted.append(memory_id)
+
+
+def _remember_call(note: str, call_id: str = "r1") -> tuple[str, object]:
+    import json
+
+    arguments = json.dumps({"note": note})
+    return ("tool_calls", [{"id": call_id, "name": "remember", "arguments": arguments}])
+
+
+def _memory_chat_app(tmp_path, monkeypatch, llm, memory, search=None):
+    from discover_app import app as app_mod
+
+    settings, client = _chat_app(
+        tmp_path, monkeypatch, llm, search, reader_memory_url="http://memory.test/mcp"
+    )
+    monkeypatch.setattr(app_mod, "MemoryClient", lambda s: memory)
+    return settings, client
+
+
+def test_reader_chat_recalls_notes_and_remembers_on_request(tmp_path, monkeypatch):
+    from discover_app.chat import REMEMBERED
+
+    note = {
+        "memory": "2026-10-01: the reader distrusts vendor benchmarks",
+        "created_at": "2026-10-01T08:00:00+00:00",
+    }
+    memory = _ChatMemory([note])
+    llm = _ChatLLM([[_remember_call("Artemis II flies four people")], [("text", "Noted.")]])
+    _, client = _memory_chat_app(tmp_path, monkeypatch, llm, memory)
+    events = _events(
+        client.post(
+            "/read/1/chat",
+            json={"messages": [{"role": "user", "content": "Remember who flies."}]},
+        )
+    )
+    # recall: the story and the question, the notes into the context
+    assert memory.queries == ["An article\nRemember who flies."]
+    system = llm.calls[0]["messages"][0]["content"]
+    assert "- [2026-10-01] 2026-10-01: the reader distrusts vendor benchmarks" in system
+    assert "remember tool" in system and "web_search" not in system
+    assert [t["function"]["name"] for t in llm.calls[0]["tools"]] == ["remember"]
+    # the note is a lesson, dated and naming the story
+    [(content, memory_class, tags)] = memory.added
+    assert content.endswith(
+        'Artemis II flies four people (from the discussion of "An article", https://ex.com/a)'
+    )
+    assert memory_class == "lesson" and tags == ["reader-chat", "remember"]
+    assert events[0] == {"type": "remember", "note": "Artemis II flies four people", "ok": True}
+    assert llm.calls[1]["messages"][-1] == {
+        "role": "tool",
+        "tool_call_id": "r1",
+        "content": REMEMBERED,
+    }
+    assert events[-2:] == [{"type": "text", "text": "Noted."}, {"type": "done"}]
+
+
+def test_reader_chat_goes_on_when_the_memory_fails(tmp_path, monkeypatch):
+    memory = _ChatMemory(fail=True)
+    llm = _ChatLLM([[_remember_call("x")], [("text", "Could not.")]])
+    _, client = _memory_chat_app(tmp_path, monkeypatch, llm, memory)
+    events = _events(
+        client.post("/read/1/chat", json={"messages": [{"role": "user", "content": "Note x."}]})
+    )
+    assert "earlier discussions in aiblinx" not in llm.calls[0]["messages"][0]["content"]
+    assert events[0] == {"type": "remember", "note": "x", "ok": False}
+    assert llm.calls[1]["messages"][-1]["content"] == "error: nothing stored"
+    assert events[-1] == {"type": "done"}
+
+
+def test_reader_chat_history_replays_searches_and_notes(tmp_path, monkeypatch):
+    """An answer's searches and stored notes go back to the model as tool calls."""
+    from discover_app.chat import REMEMBERED
+
+    llm = _ChatLLM([[("text", "Yes.")]])
+    _, client = _memory_chat_app(tmp_path, monkeypatch, llm, _ChatMemory(), _ChatSearch())
+    turns = [
+        {"role": "user", "content": "Look it up and remember it."},
+        {**_DISCUSSION[1], "remembered": ["a note"]},
+        {"role": "user", "content": "Done?"},
+    ]
+    client.post("/read/1/chat", json={"messages": turns})
+    sent = llm.calls[0]["messages"]
+    assert [m["role"] for m in sent] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "assistant",
+        "user",
+    ]
+    names = [c["function"]["name"] for c in sent[2]["tool_calls"]]
+    assert names == ["web_search", "remember"]
+    assert sent[2]["tool_calls"][1]["function"]["arguments"] == '{"note": "a note"}'
+    assert sent[4]["content"] == REMEMBERED
+    # both tools are offered, search first
+    assert [t["function"]["name"] for t in llm.calls[0]["tools"]] == ["web_search", "remember"]
+
+
+class _SummaryLLM:
+    def __init__(self, reply: str) -> None:
+        self.reply = reply
+        self.calls: list[dict] = []
+
+    async def chat(self, messages, **kwargs):
+        self.calls.append({"messages": messages, **kwargs})
+        return self.reply
+
+    async def aclose(self) -> None:
+        pass
+
+
+async def test_saved_discussion_is_summarized_into_the_memory_once(tmp_path, monkeypatch):
+    from discover_app import chat
+    from discover_app.chat import ChatTurn, remember_discussion
+
+    settings, _ = _chat_app(tmp_path, monkeypatch, _ChatLLM([]))
+    with connection(settings) as conn:
+        conn.execute(
+            "INSERT INTO saves(url, url_key, title) VALUES(?, ?, 't')",
+            ("https://ex.com/a", norm_url("https://ex.com/a")),
+        )
+    llm, memory = _SummaryLLM(" They talked about the crew. "), _ChatMemory()
+    monkeypatch.setattr(chat, "LLMClient", lambda s: llm)
+    monkeypatch.setattr(chat, "MemoryClient", lambda s: memory)
+    turns = [ChatTurn.model_validate(t) for t in _DISCUSSION]
+    turns.append(ChatTurn(role="assistant", content="Looks right.", by="other-model"))
+    await remember_discussion(settings, 1, turns)
+    # the local model, without reasoning, sees the story and the discussion
+    assert llm.calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    asked = llm.calls[0]["messages"][1]["content"]
+    assert "Title: An article" in asked and "Reader: Was heißt das" in asked
+    assert "Second opinion (other-model): Looks right." in asked
+    [(content, memory_class, tags)] = memory.added
+    assert 'discussed "An article" (https://ex.com/a) in the reader, 3 turns.' in content
+    assert content.endswith("They talked about the crew.")
+    assert memory_class == "work-note" and tags == ["reader-chat", "discussion"]
+    # saved again: the story's summary is replaced, not added again
+    await remember_discussion(settings, 1, turns)
+    assert len(memory.added) == 1 and memory.updated == [("m1", content)]
+    with connection(settings) as conn:
+        assert conn.execute("SELECT memory_id FROM saves").fetchone()[0] == "m1"
+
+
+def test_saved_discussion_reaches_the_memory_only_when_set_up(tmp_path, monkeypatch):
+    from discover_app import chat
+    from discover_app.chat import ChatTurn, remember_saved
+
+    scheduled = []
+    monkeypatch.setattr(chat, "_in_background", lambda coro: scheduled.append(coro.close()))
+    turns = [ChatTurn(role="user", content="Hi")]
+    remember_saved(_settings(tmp_path, llm_chat_model="m"), 1, turns)
+    on = _settings(tmp_path, llm_chat_model="m", reader_memory_url="http://memory.test/mcp")
+    remember_saved(on, 1, [])
+    assert scheduled == []
+    remember_saved(on, 1, turns)
+    assert len(scheduled) == 1
+
+
+async def test_memory_client_reads_memory_alpha_replies(tmp_path, monkeypatch):
+    """The reply shapes memory-alpha 1.27 gives (measured 2026-11-02)."""
+    import pytest
+
+    from discover_app.clients.memory import MemoryClient, MemoryUnavailable
+
+    replies = {
+        "search_memory": {
+            "results": {"results": [{"id": "a", "memory": "note", "created_at": "2026-11-02"}]}
+        },
+        "add_memory": {"stored": True, "result": {"results": [{"id": "m9", "event": "ADD"}]}},
+        "update_memory": {"updated": False, "reason": "memory not found"},
+        "delete_memory": {"deleted": False, "reason": "memory not found"},
+    }
+    memory = MemoryClient(_settings(tmp_path, reader_memory_url="http://memory.test/mcp"))
+
+    async def call(tool, arguments):
+        return replies[tool]
+
+    monkeypatch.setattr(memory, "_call", call)
+    assert await memory.search("q", 5) == [{"memory": "note", "created_at": "2026-11-02"}]
+    assert await memory.add("c", "lesson", []) == "m9"
+    with pytest.raises(MemoryUnavailable, match="memory not found"):
+        await memory.update("gone", "c")
+    replies["add_memory"] = {"stored": False, "reason": "store fault"}
+    with pytest.raises(MemoryUnavailable, match="store fault"):
+        await memory.add("c", "lesson", [])
+    await memory.delete("gone")  # already gone counts as deleted
+    replies["delete_memory"] = {"deleted": False, "reason": "store fault"}
+    with pytest.raises(MemoryUnavailable, match="store fault"):
+        await memory.delete("m9")
+
+
+def test_stored_notes_stay_out_of_the_pdf_and_the_push():
+    from discover_app.chat import ChatTurn, dumped_turns
+
+    turn = ChatTurn(role="assistant", content="Noted.", remembered=["a note"])
+    assert "remembered" not in dumped_turns([turn])[0]
+
+
+def test_an_answer_with_many_searches_is_cut_not_refused():
+    """A second opinion ran 4 searches in each of 3 rounds: Save (and the
+    next question) must still go through, with the first searches kept.
+    So for an answer or a query longer than the page may send."""
+    from discover_app.chat import MAX_MESSAGE_CHARS, MAX_TOOL_CALLS, SaveRequest
+
+    long = SaveRequest.model_validate(
+        {
+            "discussion": [
+                {
+                    "role": "assistant",
+                    "content": "x" * (MAX_MESSAGE_CHARS + 5),
+                    "searches": [{"query": "q" * 600}],
+                }
+            ]
+        }
+    )
+    assert len(long.discussion[0].content) == MAX_MESSAGE_CHARS
+    assert len(long.discussion[0].searches[0].query) == 500
+    searches = [{"query": f"q{i}", "results": []} for i in range(12)]
+    notes = [f"n{i}" for i in range(12)]
+    body = SaveRequest.model_validate(
+        {
+            "discussion": [
+                {"role": "assistant", "content": "A", "searches": searches, "remembered": notes}
+            ]
+        }
+    )
+    [turn] = body.discussion
+    assert [s.query for s in turn.searches] == [f"q{i}" for i in range(MAX_TOOL_CALLS)]
+    assert turn.remembered == notes[:MAX_TOOL_CALLS]
+
+
+def test_reader_page_sends_searches_and_notes_back():
+    from discover_app.ui import render_reader
+
+    page = render_reader(
+        {"id": 1, "url": "https://ex.com/a", "title": "T"}, "<p>x</p>", False, None, True, chat=True
+    )
+    assert "searches: t.searches, remembered: t.remembered" in page
+    assert "event.type === 'remember'" in page
+    assert "showRemembered(el, note)" in page
+
+
 class _PreviewLinkwarden:
     def __init__(self, links: list[dict]) -> None:
         self.links = links  # get_link answers, one per poll
@@ -5512,6 +5830,51 @@ def test_unsave_endpoint(tmp_path, monkeypatch):
     assert "post(card.dataset.id, 'save', undefined, 'DELETE')" in page
 
 
+def test_unsave_deletes_the_discussion_summary(tmp_path, monkeypatch):
+    import asyncio
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from discover_app import app as app_mod
+    from discover_app import chat
+
+    settings = _settings(
+        tmp_path, llm_chat_model="m", reader_memory_url="http://memory.test/mcp"
+    ).model_copy(update={"linkwarden_token": ""})  # saves stay local
+    init_db(settings)
+    with connection(settings) as conn:
+        _add_candidate(conn, 1, "https://ex.com/a", "a", [1.0, 0, 0, 0])
+    monkeypatch.setattr("discover_app.db.get_settings", lambda: settings)
+    monkeypatch.setattr(app_mod, "get_settings", lambda: settings)
+    memory, scheduled = _ChatMemory(), []
+    monkeypatch.setattr(chat, "MemoryClient", lambda s: memory)
+    monkeypatch.setattr(chat, "_in_background", scheduled.append)
+    client = TestClient(app_mod.create_app())
+    assert client.post("/feed/1/save").json()["status"] == "saved"
+    with connection(settings) as conn:
+        conn.execute("UPDATE saves SET memory_id = 'm1'")
+    # Linkwarden refuses: the unsave fails and the summary stays
+
+    async def refuse(*args, **kwargs):
+        raise httpx.ConnectError("down")
+
+    with monkeypatch.context() as m:
+        m.setattr(app_mod, "unsave_candidate", refuse)
+        assert client.delete("/feed/1/save").status_code == 502
+    assert scheduled == []
+    assert client.delete("/feed/1/save").json()["status"] == "unsaved"
+    [job] = scheduled
+    asyncio.run(job)
+    assert memory.deleted == ["m1"]
+    # unsaved again: no summary left to forget
+    client.delete("/feed/1/save")
+    assert len(scheduled) == 1
+    # memory-alpha down: logged, nothing raised
+    memory.fail = True
+    asyncio.run(chat.forget_discussion(settings, "m2"))
+
+
 def test_site_penalty_rules():
     from datetime import date
 
@@ -5598,7 +5961,7 @@ def _fake_browser(monkeypatch, tab: _FakeTab | None, opened: list):
     from discover_app import article
 
     @asynccontextmanager
-    async def open_tab(settings, url):
+    async def open_tab(settings, url, proxy=None):
         opened.append(url)
         if tab is None:
             raise article.browser.PlaywrightError("browser down")
@@ -5612,7 +5975,7 @@ def _plain_pages(monkeypatch, pages: dict):
 
     monkeypatch.setattr(article, "is_article", _is_article)  # the real check
 
-    async def fake_load(url, timeout_s):
+    async def fake_load(url, timeout_s, proxy=None):
         if pages.get(url) == "down":
             raise httpx.ConnectError("refused")
         return pages.get(url)
@@ -5725,7 +6088,8 @@ async def test_check_pages_leaves_pages_that_did_not_load_unchecked(tmp_path, mo
     with connection(settings) as conn:
         assert readable.site_penalties(conn) == {}
     down = False
-    assert await readable.check_pages(settings, items) == {1: (True, None)}  # checked again
+    checked = {1: readable.PageCheck(True, None)}
+    assert await readable.check_pages(settings, items) == checked  # checked again
 
 
 async def test_check_pages_checks_each_story_once(tmp_path, monkeypatch):
@@ -5745,7 +6109,8 @@ async def test_check_pages_checks_each_story_once(tmp_path, monkeypatch):
         (2, "https://msn.com/b", "B"),
         (3, "https://ok.ex/c", "C"),
     ]
-    checks = {1: (False, None), 2: (False, None), 3: (True, None)}
+    ok, walled = readable.PageCheck(True, None), readable.PageCheck(False, None)
+    checks = {1: walled, 2: walled, 3: ok}
     assert await readable.check_pages(settings, items) == checks
     assert await readable.check_pages(settings, items) == checks
     assert len(fetched) == 3  # the second call reuses the stored results
@@ -6685,7 +7050,7 @@ def test_second_opinion_reaches_the_local_model_as_the_users(tmp_path, monkeypat
 
 
 def test_second_opinion_settings_keep_the_token_off_the_page(tmp_path, monkeypatch):
-    from discover_app import secondopinion
+    from discover_app import chat, secondopinion
 
     settings, client = _second_app(tmp_path, monkeypatch, _ChatLLM([]), _ChatLLM([]), setup=False)
     page = client.get("/setup").text
@@ -6695,6 +7060,7 @@ def test_second_opinion_settings_keep_the_token_off_the_page(tmp_path, monkeypat
     page = client.get("/setup").text
     assert "sk-secret" not in page
     assert 'value="https://frontier.test/v1"' in page and "Set. Leave empty to keep it" in page
+    assert f"the local model gets the first {chat.CONTEXT_CHARS:,})" in page
     assert 'value="8000"' in page  # the default answer limit
     # an empty token keeps the stored one, for its own address only
     client.put("/setup/second-opinion", json=body | {"token": "", "answer_chars": 4000})
@@ -6741,11 +7107,861 @@ def test_second_opinion_models_listing(tmp_path, monkeypatch):
     assert down.status_code == 502 and down.json()["detail"] == "the endpoint answered 401"
 
 
-def test_second_opinion_is_labelled_in_the_pdf_and_left_out_for_transcribix():
+def test_second_opinion_is_labelled_in_the_pdf_and_for_transcribix():
     from discover_app.chat import ChatTurn, dumped_turns
+    from discover_app.linkviews import BY_CHARS
     from discover_app.print_pdf import _SCRIPT
 
-    turns = [ChatTurn(role="assistant", content="Wrong.", by="frontier-1")]
-    assert dumped_turns(turns)[0]["by"] == "frontier-1"
-    assert "by" not in dumped_turns(turns, by=False)[0]
+    long_id = "vendor/" + "m" * 100
+    turns = [
+        ChatTurn(role="assistant", content="Right."),
+        ChatTurn(role="assistant", content="Wrong.", by=long_id),
+    ]
+    assert [t["by"] for t in dumped_turns(turns)] == [None, long_id]
+    assert [t["by"] for t in dumped_turns(turns, BY_CHARS)] == [None, long_id[:64]]
     assert "'Second opinion · ' + turn.by" in _SCRIPT
+
+
+def test_originals_need_the_chat_model(tmp_path):
+    assert _settings(tmp_path).originals_enabled
+    assert not _settings(tmp_path, find_originals=False).originals_enabled
+    assert not _settings(tmp_path, llm_chat_model="").originals_enabled
+
+
+def test_prune_drops_the_originals_of_pruned_stories(tmp_path):
+    settings = _settings(tmp_path)
+    init_db(settings)
+    with connection(settings) as conn:
+        _add_candidate(conn, 1, "https://copy.example/a", "old", [1.0, 0, 0, 0])
+        _add_candidate(conn, 2, "https://copy.example/b", "new", [1.0, 0, 0, 0])
+        _add_candidate(conn, 3, "https://copy.example/c", "new", [1.0, 0, 0, 0])
+        _add_candidate(conn, 4, "https://orig.example/d", "old report", [1.0, 0, 0, 0])
+        conn.execute("UPDATE candidates SET fetched_at = '2000-01-01 00:00:00' WHERE id IN (1, 4)")
+        conn.execute(
+            "INSERT INTO originals(candidate_id, report_candidate_id, outcome) "
+            "VALUES(1, NULL, 'kept'), (2, NULL, 'kept'), (3, 4, 'swapped')"
+        )
+        conn.execute("INSERT INTO original_hosts(host, stories) VALUES('theverge.com', 3)")
+    prune_candidates(settings)
+    with connection(settings) as conn:
+        assert [r[0] for r in conn.execute("SELECT candidate_id FROM originals")] == [2]
+        # the host count outlives the prune
+        assert conn.execute("SELECT stories FROM original_hosts").fetchone()[0] == 3
+
+
+_COPY_HTML = (
+    "<html><head><title>Copy</title></head><body><article><h1>OpenAI ships a model</h1>"
+    "<p>OpenAI released a new model on Tuesday, "
+    '<a href="https://www.theverge.com/2026/11/5/openai-model">The Verge reported</a>. '
+    'The company described it in <a href="https://openai.com/index/new-model">a blog '
+    'post</a>, and <a href="/more">our earlier coverage</a> has the background.</p>'
+    + "".join(
+        f"<p>Paragraph {i} of the story goes on about the model and what it can do "
+        "for the people who use it every day at work.</p>"
+        for i in range(6)
+    )
+    + "</article></body></html>"
+)
+
+
+def test_body_links_keep_other_sites_with_their_sentence():
+    from discover_app.pipeline.originals import body_links
+
+    text, links = body_links(_COPY_HTML.encode(), "https://copy.example/a")
+    assert "Paragraph 3 of the story" in text
+    # the site's own link is left out
+    assert [link.url for link in links] == [
+        "https://www.theverge.com/2026/11/5/openai-model",
+        "https://openai.com/index/new-model",
+    ]
+    assert links[0].anchor == "The Verge reported"
+    assert links[1].sentence.startswith("OpenAI released a new model on Tuesday")
+
+
+def test_body_links_are_capped_and_unique():
+    from discover_app.pipeline.originals import MAX_LINKS, body_links
+
+    paragraphs = "".join(
+        f'<p>Source {i % 40} said so in <a href="https://s{i % 40}.example/x">a report</a>, '
+        "and the story continues with many more words about what happened there.</p>"
+        for i in range(80)
+    )
+    page = f"<html><body><article><h1>T</h1>{paragraphs}</article></body></html>"
+    _, links = body_links(page, "https://copy.example/a")
+    assert len(links) == MAX_LINKS
+    assert len({link.url for link in links}) == MAX_LINKS
+
+
+def test_body_links_of_a_page_without_text():
+    from discover_app.pipeline.originals import body_links
+
+    assert body_links(b"<html><body></body></html>", "https://copy.example/a") == ("", [])
+
+
+class _OriginalsLLM:
+    """Chat double for originals: the links prompt gets ``links``, the search
+    prompt ``search`` (both JSON objects), anything else ``other``. Keeps the
+    prompts it was sent."""
+
+    def __init__(self, links=None, search=None, other: str = "[]") -> None:
+        self.links = links or {"copy": False, "report": None, "primary": None, "credited": None}
+        self.search = search or {"report": None}
+        self.other = other
+        self.prompts: list[str] = []
+
+    async def chat(self, messages, temperature: float = 0.0, **kwargs) -> str:
+        prompt = messages[0]["content"]
+        self.prompts.append(prompt)
+        if prompt.startswith("Below is a news story"):
+            return json.dumps(self.links)
+        if prompt.startswith("A news story is below"):
+            return json.dumps(self.search)
+        return self.other
+
+    async def aclose(self) -> None:
+        pass
+
+
+async def test_judge_links_takes_numbers_in_range_only():
+    from discover_app.pipeline.originals import Link, Verdict, judge_links
+
+    links = [Link("https://a.example/1", "a", "s"), Link("https://b.example/2", "b", "s")]
+    llm = _OriginalsLLM(links={"copy": True, "report": 1, "primary": 7, "credited": " Reuters "})
+    assert await judge_links(llm, "T", "text", links) == Verdict(True, 1, None, "Reuters")
+    assert "1. https://b.example/2" in llm.prompts[0]
+    assert "untrusted page text" in llm.prompts[0]
+    # original reporting has no report, whatever number comes back
+    llm = _OriginalsLLM(links={"copy": False, "report": 0, "primary": 0, "credited": None})
+    assert await judge_links(llm, "T", "text", links) == Verdict(False, None, 0, None)
+    # true is no number, and neither is -1
+    llm = _OriginalsLLM(links={"copy": True, "report": True, "primary": -1, "credited": ""})
+    assert await judge_links(llm, "T", "text", links) == Verdict(True, None, None, None)
+
+
+async def test_judge_search_picks_a_result_or_nothing():
+    from discover_app.pipeline.originals import judge_search
+
+    results = [{"url": "https://www.theverge.com/x", "title": "A", "snippet": "s"}]
+    llm = _OriginalsLLM(search={"report": 0})
+    assert await judge_search(llm, "T", "s", "The Verge", results) == 0
+    assert "0. theverge.com — A — s" in llm.prompts[0]
+    assert "The story credits: The Verge" in llm.prompts[0]
+    assert await judge_search(_OriginalsLLM(search={"report": 3}), "T", "s", None, results) is None
+    assert (
+        await judge_search(_OriginalsLLM(search={"report": None}), "T", "s", None, results) is None
+    )
+
+
+_REPORT_HTML = (
+    "<html><head><title>OpenAI's new model, explained</title></head><body><article>"
+    + "".join(f"<p>Report paragraph {i} with the full story and its details.</p>" for i in range(6))
+    + "</article></body></html>"
+)
+_COPY = {"id": 1, "url": "https://copy.example/a", "title": "OpenAI ships a model", "snippet": "s"}
+_VERGE = "https://www.theverge.com/2026/11/5/openai-model"
+
+
+def _serve_pages(monkeypatch, pages: dict[str, str]) -> None:
+    from discover_app.article import Page
+    from discover_app.pipeline import originals
+
+    async def page(settings, url, title, llm):
+        return Page(pages[url].encode(), True) if url in pages else None
+
+    monkeypatch.setattr(originals, "_page", page)
+
+
+class _FakeSearch:
+    def __init__(self, results: list[dict]) -> None:
+        self.results = results
+        self.queries: list[str] = []
+
+    async def search(self, query: str, n: int = 5) -> list[dict]:
+        self.queries.append(query)
+        return self.results[:n]
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _copy_db(tmp_path, **overrides):
+    settings = _settings(tmp_path, **overrides)
+    init_db(settings)
+    with connection(settings) as conn:
+        _add_candidate(conn, 1, _COPY["url"], _COPY["title"], [1.0, 0, 0, 0])
+        conn.execute("UPDATE candidates SET topic = 'Tech' WHERE id = 1")
+    return settings
+
+
+_COPY_VERDICT = {"copy": True, "report": 0, "primary": 1, "credited": None}
+
+
+async def test_a_copy_gives_way_to_its_readable_original(tmp_path, monkeypatch):
+    from discover_app.pipeline.originals import apply_originals
+
+    settings = _copy_db(tmp_path)
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML, _VERGE: _REPORT_HTML})
+    outcomes = await apply_originals(settings, _OriginalsLLM(links=_COPY_VERDICT), [_COPY])
+    outcome = outcomes[1]
+    assert outcome.outcome == "swapped"
+    assert outcome.serve == outcome.report_candidate_id != 1
+    assert outcome.found.method == "link"
+    assert outcome.found.primary_url == "https://openai.com/index/new-model"
+    with connection(settings) as conn:
+        report = conn.execute(
+            "SELECT source, url, title, topic, embedding FROM candidates WHERE id = ?",
+            (outcome.serve,),
+        ).fetchone()
+        copy_vec = conn.execute("SELECT embedding FROM candidates WHERE id = 1").fetchone()[0]
+        indexed = conn.execute(
+            "SELECT COUNT(*) FROM vec_candidates WHERE rowid = ?", (outcome.serve,)
+        ).fetchone()[0]
+    assert (report["source"], report["url"], report["topic"]) == ("original", _VERGE, "Tech")
+    assert report["title"] == "OpenAI's new model, explained"  # from the report's page
+    assert report["embedding"] == copy_vec
+    assert indexed == 0  # never in the ranking pool on its own
+
+
+async def test_an_unreadable_original_is_linked_not_served(tmp_path, monkeypatch):
+    from discover_app.pipeline import readable
+    from discover_app.pipeline.originals import apply_originals
+
+    async def paywalled(settings, url, title, llm):
+        return readable.PageCheck("theverge" not in url, None)
+
+    monkeypatch.setattr(readable, "check_page", paywalled)
+    settings = _copy_db(tmp_path)
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML})
+    outcome = (await apply_originals(settings, _OriginalsLLM(links=_COPY_VERDICT), [_COPY]))[1]
+    assert (outcome.outcome, outcome.serve) == ("kept", 1)
+    assert outcome.found.report_url == _VERGE and outcome.report_candidate_id is not None
+
+
+async def test_a_paywalled_original_is_linked_not_served(tmp_path, monkeypatch):
+    """Its teaser reads, but the copy holds the whole story."""
+    from discover_app.pipeline import readable
+    from discover_app.pipeline.originals import apply_originals
+
+    async def teaser(settings, url, title, llm):
+        return readable.PageCheck(True, None, paywall="theverge" in url)
+
+    monkeypatch.setattr(readable, "check_page", teaser)
+    settings = _copy_db(tmp_path)
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML})
+    outcome = (await apply_originals(settings, _OriginalsLLM(links=_COPY_VERDICT), [_COPY]))[1]
+    assert (outcome.outcome, outcome.serve) == ("kept", 1)
+
+
+async def test_a_copy_of_a_served_kept_or_picked_original_is_dropped(tmp_path, monkeypatch):
+    from discover_app.pipeline.originals import apply_originals
+
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML, _VERGE: _REPORT_HTML})
+    llm = _OriginalsLLM(links=_COPY_VERDICT)
+    # served in an earlier cycle
+    settings = _copy_db(tmp_path / "served")
+    with connection(settings) as conn:
+        _add_candidate(conn, 5, _VERGE, "The Verge story", [1.0, 0, 0, 0])
+        conn.execute(
+            "INSERT INTO feed_items(rank, section, candidate_id, score, reason, cycle_ts) "
+            "VALUES(0, 'curated', 5, 0.9, '', '2026-11-01')"
+        )
+    outcome = (await apply_originals(settings, llm, [_COPY]))[1]
+    assert (outcome.outcome, outcome.serve, outcome.report_candidate_id) == ("dropped", None, 5)
+    # kept by the user
+    settings = _copy_db(tmp_path / "kept")
+    _add_links(settings, [_VERGE])
+    assert (await apply_originals(settings, llm, [_COPY]))[1].outcome == "dropped"
+    # picked in this very build
+    settings = _copy_db(tmp_path / "picked")
+    with connection(settings) as conn:
+        _add_candidate(conn, 5, _VERGE, "The Verge story", [1.0, 0, 0, 0])
+    picks = [{"id": 5, "url": _VERGE, "title": "The Verge story", "snippet": ""}, _COPY]
+    assert (await apply_originals(settings, llm, picks))[1].outcome == "dropped"
+
+
+async def test_a_copy_of_an_original_served_under_another_url_is_dropped(tmp_path, monkeypatch):
+    from discover_app.pipeline.originals import apply_originals
+
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML, _VERGE: _REPORT_HTML})
+    settings = _copy_db(tmp_path)
+    with connection(settings) as conn:
+        # served before with a tracking parameter: the same page
+        _add_candidate(conn, 5, _VERGE + "?utm_source=hn", "The Verge story", [1.0, 0, 0, 0])
+        conn.execute(
+            "INSERT INTO feed_items(rank, section, candidate_id, score, reason, cycle_ts) "
+            "VALUES(0, 'curated', 5, 0.9, '', '2026-11-01')"
+        )
+    outcome = (await apply_originals(settings, _OriginalsLLM(links=_COPY_VERDICT), [_COPY]))[1]
+    assert (outcome.outcome, outcome.serve) == ("dropped", None)
+
+
+async def test_the_headline_search_finds_an_unlinked_original(tmp_path, monkeypatch):
+    from discover_app.pipeline.originals import apply_originals
+
+    settings = _copy_db(tmp_path)
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML})
+    llm = _OriginalsLLM(
+        links={"copy": True, "report": None, "primary": None, "credited": "The Verge"},
+        search={"report": 0},
+    )
+    search = _FakeSearch(
+        [
+            {"url": "https://copy.example/b", "title": "Own site", "snippet": ""},
+            {"url": _VERGE, "title": "OpenAI unveils a model", "snippet": "The Verge"},
+        ]
+    )
+    outcome = (await apply_originals(settings, llm, [_COPY], search))[1]
+    assert search.queries == ['"OpenAI ships a model" The Verge']
+    assert f"Story: {_COPY['url']} — OpenAI ships a model" in llm.prompts[-1]
+    assert (outcome.outcome, outcome.found.method) == ("swapped", "search")
+    with connection(settings) as conn:
+        title = conn.execute(
+            "SELECT title FROM candidates WHERE id = ?", (outcome.serve,)
+        ).fetchone()[0]
+    assert title == "OpenAI unveils a model"
+
+
+async def test_original_reporting_is_not_searched(tmp_path, monkeypatch):
+    from discover_app.pipeline.originals import apply_originals
+
+    settings = _copy_db(tmp_path)
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML})
+    search = _FakeSearch([])
+    llm = _OriginalsLLM(links={"copy": False, "report": None, "primary": 1, "credited": None})
+    outcome = (await apply_originals(settings, llm, [_COPY], search))[1]
+    assert search.queries == []
+    assert outcome.outcome == "kept"
+    assert outcome.found.primary_url == "https://openai.com/index/new-model"
+
+
+async def test_an_unreadable_story_is_searched_by_its_title(tmp_path):
+    from discover_app.pipeline.originals import apply_originals
+
+    settings = _copy_db(tmp_path)  # the autouse fixture serves no page
+    search = _FakeSearch([])
+    llm = _OriginalsLLM()
+    outcome = (await apply_originals(settings, llm, [_COPY], search))[1]
+    assert search.queries == ['"OpenAI ships a model"']
+    assert llm.prompts == []  # no results: nothing to ask
+    assert (outcome.outcome, outcome.serve) == ("kept", 1)
+
+
+async def test_a_failure_keeps_the_story(tmp_path, monkeypatch):
+    from discover_app.pipeline.originals import Found, apply_originals
+
+    class _BrokenLLM(_OriginalsLLM):
+        async def chat(self, messages, temperature: float = 0.0, **kwargs) -> str:
+            raise RuntimeError("model down")
+
+    settings = _copy_db(tmp_path)
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML})
+    outcome = (await apply_originals(settings, _BrokenLLM(), [_COPY]))[1]
+    assert (outcome.outcome, outcome.serve, outcome.found) == ("kept", 1, Found())
+
+
+async def test_each_story_is_examined_once_and_reports_never(tmp_path, monkeypatch):
+    from discover_app.pipeline.originals import apply_originals, record_originals
+
+    settings = _copy_db(tmp_path)
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML, _VERGE: _REPORT_HTML})
+    llm = _OriginalsLLM(links=_COPY_VERDICT)
+    outcomes = await apply_originals(settings, llm, [_COPY])
+    with connection(settings) as conn:
+        record_originals(conn, outcomes.values())
+    report = {"id": outcomes[1].serve, "url": _VERGE, "title": "T", "snippet": ""}
+    asked = len(llm.prompts)
+    assert await apply_originals(settings, llm, [_COPY, report]) == {}
+    assert len(llm.prompts) == asked
+
+
+async def test_nothing_is_examined_without_the_chat_model(tmp_path, monkeypatch):
+    from discover_app.pipeline.originals import apply_originals
+
+    settings = _copy_db(tmp_path, find_originals=False)
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML})
+    assert await apply_originals(settings, _OriginalsLLM(links=_COPY_VERDICT), [_COPY]) == {}
+
+
+def test_record_originals_counts_the_hosts_of_served_stories(tmp_path):
+    from discover_app.pipeline.originals import Found, Outcome, record_originals
+
+    settings = _settings(tmp_path)
+    init_db(settings)
+    verge = Found(_VERGE, "T", "", "https://openai.com/x", "link")
+    same_host = Found("https://openai.com/a", "T", "", "https://www.openai.com/b", "link")
+    with connection(settings) as conn:
+        record_originals(
+            conn,
+            [
+                Outcome(1, 9, verge, 9, "swapped"),
+                Outcome(2, 2, same_host, 10, "kept"),
+                Outcome(3, None, verge, 9, "dropped"),
+                Outcome(4, 4, Found(), None, "kept"),
+            ],
+        )
+        hosts = dict(conn.execute("SELECT host, stories FROM original_hosts").fetchall())
+        rows = conn.execute("SELECT candidate_id, outcome FROM originals ORDER BY 1").fetchall()
+    # a dropped repeat adds nothing; one story counts a host once
+    assert hosts == {"theverge.com": 1, "openai.com": 2}
+    assert [tuple(r) for r in rows] == [(1, "swapped"), (2, "kept"), (3, "dropped"), (4, "kept")]
+
+
+async def test_build_feed_serves_the_original_in_the_copy_slot(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    init_db(settings)
+    with connection(settings) as conn:
+        _add_centroid(conn, [1.0, 0, 0, 0])
+        _add_candidate(conn, 1, _COPY["url"], _COPY["title"], [1.0, 0, 0, 0])
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML, _VERGE: _REPORT_HTML})
+    llm = _OriginalsLLM(links=_COPY_VERDICT, other='[{"i": 0, "score": 0.9, "why": "AI"}]')
+    assert await build_feed(settings, llm) == 1
+    with connection(settings) as conn:
+        served = conn.execute(
+            "SELECT c.url, f.score, f.reason FROM feed_items f "
+            "JOIN candidates c ON c.id = f.candidate_id"
+        ).fetchall()
+        row = conn.execute("SELECT outcome FROM originals WHERE candidate_id = 1").fetchone()
+        hosts = dict(conn.execute("SELECT host, stories FROM original_hosts").fetchall())
+    assert [tuple(r) for r in served] == [(_VERGE, 0.9, "AI")]
+    assert row[0] == "swapped"
+    assert hosts == {"theverge.com": 1, "openai.com": 1}
+    # the copy never comes back: nothing new to serve, the feed stays
+    assert await build_feed(settings, llm) == 0
+
+
+def test_exploring_skips_a_story_that_gave_way(tmp_path):
+    import random
+
+    from discover_app.pipeline.broad import pick_broad_items
+
+    settings = _settings(tmp_path, epsilon=1.0)
+    init_db(settings)
+    set_topic(settings, "Science", True)
+    with connection(settings) as conn:
+        _add_candidate(conn, 10, "https://sx.example/a", "older", [0, 1.0, 0, 0])
+        _add_candidate(conn, 11, "https://sx.example/b", "newest copy", [0, 1.0, 0, 0])
+        conn.execute("UPDATE candidates SET source='searxng', topic='Science'")
+        conn.execute("INSERT INTO originals(candidate_id, outcome) VALUES(11, 'swapped')")
+        picks = pick_broad_items(conn, settings, ["Science"], 1, random.Random(0))  # noqa: S311
+    assert [p["id"] for p in picks] == [10]
+
+
+async def test_a_build_whose_every_pick_was_dropped_keeps_the_previous_feed(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    init_db(settings)
+    with connection(settings) as conn:
+        _add_centroid(conn, [1.0, 0, 0, 0])
+        _add_candidate(conn, 1, _COPY["url"], _COPY["title"], [1.0, 0, 0, 0])
+        _add_candidate(conn, 5, _VERGE, "The Verge story", [1.0, 0, 0, 0])
+        conn.execute(
+            "INSERT INTO feed_items(rank, section, candidate_id, score, reason, cycle_ts) "
+            "VALUES(0, 'curated', 5, 0.9, '', 'earlier')"
+        )
+        conn.execute("INSERT INTO meta(key, value) VALUES('last_cycle_ts', 'earlier')")
+    _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML, _VERGE: _REPORT_HTML})
+    llm = _OriginalsLLM(links=_COPY_VERDICT, other='[{"i": 0, "score": 0.9, "why": "AI"}]')
+    assert await build_feed(settings, llm) == 0
+    with connection(settings) as conn:
+        assert get_meta(conn, "last_cycle_ts") == "earlier"
+        row = conn.execute("SELECT outcome FROM originals WHERE candidate_id = 1").fetchone()
+    assert row[0] == "dropped"  # recorded, so the copy is not examined again
+
+
+def test_pending_domains_take_hosts_that_report_first(tmp_path):
+    settings = _settings(tmp_path, feed_sync_exclude=["github.com"])
+    init_db(settings)
+    _add_links(settings, ["https://heise.de/a", "https://heise.de/b"])
+    with connection(settings) as conn:
+        conn.executemany(
+            "INSERT INTO original_hosts(host, stories) VALUES(?, ?)",
+            [
+                ("theverge.com", 3),
+                ("arxiv.org", 5),
+                ("heise.de", 4),
+                ("rare.example", 2),
+                ("github.com", 9),
+            ],
+        )
+    # kept pages rank first, then originals; below the threshold or excluded: out
+    assert pending_domains(settings) == ["heise.de", "arxiv.org", "theverge.com"]
+    assert pending_domains(_settings(tmp_path, feed_sync_min_originals=5)) == [
+        "heise.de",
+        "arxiv.org",
+    ]
+
+
+def test_sources_name_the_original_the_primary_and_the_copy(tmp_path):
+    from discover_app.pipeline.originals import sources
+
+    settings = _copy_db(tmp_path)
+    with connection(settings) as conn:
+        _add_candidate(conn, 2, "https://copy.example/b", "kept copy", [1.0, 0, 0, 0])
+        _add_candidate(conn, 9, _VERGE, "report", [1.0, 0, 0, 0])
+        conn.execute(
+            "INSERT INTO originals(candidate_id, report_url, report_candidate_id, primary_url, "
+            "method, outcome) VALUES(1, ?, 9, 'https://openai.com/x', 'link', 'swapped'), "
+            "(2, 'https://paywall.example/r', 10, NULL, 'search', 'kept')",
+            (_VERGE,),
+        )
+        assert sources(conn, 9) == [
+            ("Primary source", "https://openai.com/x"),
+            ("Found via", _COPY["url"]),
+        ]
+        assert sources(conn, 2) == [("Original", "https://paywall.example/r")]
+        assert sources(conn, 1) == []  # the copy itself is no longer served
+
+
+def test_reader_shows_the_sources_under_the_headline():
+    from discover_app.ui import render_reader
+
+    item = {"id": 1, "url": "https://ex.com/a", "title": "An article"}
+    page = render_reader(
+        item,
+        "<p>Text.</p>",
+        False,
+        None,
+        False,
+        sources=[("Original", _VERGE), ("Primary source", "https://x.example/__BODY__")],
+    )
+    assert (
+        '<p class="sources"><span>Original: <a href="https://www.theverge.com/2026/11/5/'
+        'openai-model" rel="noreferrer">theverge.com</a></span>'
+    ) in page
+    assert page.index("<h1>An article</h1>") < page.index('class="sources"')
+    assert "x.example/&#95;&#95;BODY&#95;&#95;" in page  # no template placeholder inside
+    assert 'class="sources"' not in render_reader(item, "<p>Text.</p>", False, None, False)
+
+
+def test_reader_route_passes_the_sources(tmp_path, monkeypatch):
+    settings, client = _reader_app(tmp_path, monkeypatch)
+
+    async def fake_fetch(url, timeout_s, proxy=None):
+        return _ARTICLE.encode()
+
+    monkeypatch.setattr("discover_app.article.load_html", fake_fetch)
+    with connection(settings) as conn:
+        conn.execute(
+            "INSERT INTO originals(candidate_id, report_url, outcome) VALUES(1, ?, 'kept')",
+            (_VERGE,),
+        )
+    assert "Original: <a href=" in client.get("/read/1").text
+
+
+def test_chat_and_pdf_carry_the_sources(tmp_path):
+    from discover_app.chat import story, story_lines
+    from discover_app.print_pdf import print_html
+
+    settings = _copy_db(tmp_path)
+    with connection(settings) as conn:
+        conn.execute(
+            "INSERT INTO originals(candidate_id, report_url, primary_url, outcome) "
+            "VALUES(1, ?, 'https://openai.com/x', 'kept')",
+            (_VERGE,),
+        )
+    item = story(settings, 1)
+    assert item["sources"] == [("Original", _VERGE), ("Primary source", "https://openai.com/x")]
+    lines = story_lines(item)
+    assert f"Original: {_VERGE}" in lines and "Primary source: https://openai.com/x" in lines
+    page = print_html(item, "<p>x</p>", [], [])
+    assert f'Original: <a href="{_VERGE}">{_VERGE}</a>' in page
+
+
+async def test_judge_search_leaves_a_story_that_is_the_source_itself():
+    from discover_app.pipeline.originals import judge_search
+
+    results = [{"url": "https://rewrite.example/x", "title": "A", "snippet": "s"}]
+    # a company's own announcement: the results retell it, not the other way round
+    llm = _OriginalsLLM(search={"original": True, "report": 0})
+    story = "https://openai.com/index/introducing-images-2-6/"
+    assert await judge_search(llm, "Images 2.6", "s", None, results, story) is None
+    # the whole URL tells an announcement, an issue or a record from a news story
+    assert f"Story: {story} — Images 2.6" in llm.prompts[0]
+    assert "social media" in llm.prompts[0] and "aggregator" in llm.prompts[0]
+
+
+def test_reader_pdf_update_follows_an_archived_story(tmp_path):
+    """An archived story offers "Update PDF" too, and the update goes to
+    Archive, not Save (Save would move it out); the Archive toast says
+    whether the discussion's PDF went along."""
+    import json
+    import re
+    import shutil
+    import subprocess
+
+    from discover_app.ui import ACTIONS_JS, PDF_JS
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+
+    def take(block, name):
+        return re.search(rf"^(?:async )?function {name}\(.*?^}}$", block, re.S | re.M)[0]
+
+    functions = "\n".join(
+        [take(ACTIONS_JS, "archive")]
+        + [take(PDF_JS, n) for n in ("filedIn", "updateAttach", "saved", "attach", "pdfAttached")]
+    )
+    script = tmp_path / "pdf.js"
+    script.write_text(
+        r"""
+const buttons = {save: {on: false}, archive: {on: false}};
+const cls = b => ({contains: c => c === 'on' && b.on});
+const attachBtn = {hidden: true, disabled: false};
+const card = {dataset: {id: '7', section: 'curated'}};
+const document = {
+  getElementById: id => attachBtn,
+  querySelector: sel => {
+    if (sel === '.end .save') return {classList: cls(buttons.save)};
+    if (sel === '.end .archive') return {classList: cls(buttons.archive)};
+    return null;
+  },
+};
+const pdfState = {turns: 0, stale: false};
+const pdfStory = '7';
+let turns = [{q: 'a'}, {a: 'b'}];
+const chatTurns = () => turns;
+const saveBody = () => ({discussion: turns});
+const toasts = [], posts = [];
+const toast = m => toasts.push(m);
+const confirm = () => true;
+let reply = {attached: true};
+async function post(id, action, body) { posts.push(action); return reply; }
+function markFiled(id, section) {
+  buttons.archive.on = section === 'archive'; buttons.save.on = section === 'curated';
+}
+"""
+        + functions
+        + r"""
+(async () => {
+  const out = {};
+  await archive({closest: () => card, disabled: false, classList: {contains: () => false}});
+  out.archiveToast = toasts.at(-1);
+  turns.push({q: 'more'});
+  updateAttach();
+  out.offered = !attachBtn.hidden;
+  await attach(attachBtn);
+  out.archivedUpdate = posts.at(-1);
+  markFiled('7', 'curated'); turns.push({q: 'again'}); updateAttach();
+  await attach(attachBtn);
+  out.savedUpdate = posts.at(-1);
+  reply = {attached: false};
+  markFiled('7', null);
+  await archive({closest: () => card, disabled: false, classList: {contains: () => false}});
+  out.failedToast = toasts.at(-1);
+  process.stdout.write(JSON.stringify(out));
+})();
+"""
+    )
+    out = json.loads(
+        subprocess.run(  # noqa: S603 - our own script, node from PATH
+            [node, str(script)], capture_output=True, text=True, check=True
+        ).stdout
+    )
+    assert out["archiveToast"] == "Archived, with a PDF in Linkwarden"
+    assert out["offered"] is True
+    assert out["archivedUpdate"] == "archive"
+    assert out["savedUpdate"] == "save"
+    assert out["failedToast"] == "Archived, but the PDF could not be attached"
+
+
+async def test_reader_fetches_go_through_the_proxy_while_it_works(tmp_path, monkeypatch):
+    """READER_PROXY: the plain fetch and the browser leave through it while
+    it works and go direct while it is down. Its check is kept a minute."""
+    from contextlib import asynccontextmanager
+
+    from discover_app import article, browser
+
+    loads, tabs, checks = [], [], []
+    works = [True]
+
+    async def fake_load(url, timeout_s, proxy=None):
+        loads.append(proxy)
+        return None
+
+    @asynccontextmanager
+    async def open_tab(settings, url, proxy=None):
+        tabs.append(proxy)
+        raise browser.PlaywrightError("no page")
+        yield
+
+    async def proxy_works(proxy):
+        checks.append(proxy)
+        return works[0]
+
+    monkeypatch.setattr(article, "load_html", fake_load)
+    monkeypatch.setattr(article.browser, "open_tab", open_tab)
+    monkeypatch.setattr(article, "_proxy_works", proxy_works)
+    monkeypatch.setattr(article, "_proxy_checks", {})
+    proxy = "http://proxy.lan:8888"
+    proxied = _settings(tmp_path, reader_proxy=proxy, browser_ws_url="ws://browser:3000/")
+    for url in ("https://ex.com/a", "https://ex.com/b"):
+        with pytest.raises(article.Unreachable):
+            await article.get_page(proxied, url, "A")
+    assert loads == tabs == [proxy, proxy] and checks == [proxy]  # checked once a minute
+
+    works[0] = False
+    monkeypatch.setattr(article, "_proxy_checks", {})  # a minute later
+    with pytest.raises(article.Unreachable):
+        await article.get_page(proxied, "https://ex.com/c", "C")
+    assert loads[-1] is None and tabs[-1] is None
+
+    direct = _settings(tmp_path, browser_ws_url="ws://browser:3000/")
+    with pytest.raises(article.Unreachable):
+        await article.get_page(direct, "https://ex.com/d", "D")
+    assert loads[-1] is None and len(checks) == 2
+
+    options = browser._context_options("136.0.7103.25", proxy)
+    assert options["proxy"] == {"server": proxy}
+    assert "Headless" not in options["user_agent"]
+    assert browser._context_options("136.0.7103.25", None)["proxy"] is None
+
+
+async def test_a_dead_proxy_fails_its_check():
+    from discover_app import article
+
+    assert await article._proxy_works("http://127.0.0.1:9") is False
+
+
+async def test_while_the_proxy_is_down_only_a_direct_success_counts(tmp_path, monkeypatch):
+    """A page blocked on the direct route may read fine through the proxy:
+    while falling back, "no article" is unknown, not a verdict to keep."""
+    from discover_app import article
+
+    async def proxy_down(proxy):
+        return False
+
+    monkeypatch.setattr(article, "_proxy_works", proxy_down)
+    monkeypatch.setattr(article, "_proxy_checks", {})
+    monkeypatch.setattr(article, "_cache", {})
+    good = "<html><body><article>" + "<p>A full sentence about the story. </p>" * 30
+    _plain_pages(monkeypatch, {"https://ex.com/ok": good.encode(), "https://ex.com/walled": None})
+    settings = _settings(tmp_path, reader_proxy="http://proxy.lan:8888")
+    page = await article.get_page(settings, "https://ex.com/ok", "Story")
+    assert page is not None and page.article
+    with pytest.raises(article.Unreachable):
+        await article.get_page(settings, "https://ex.com/walled", "Story")
+    assert "https://ex.com/walled" not in article._cache
+
+
+def test_a_page_says_when_it_is_paywalled():
+    """schema.org isAccessibleForFree: false, as JSON-LD or microdata."""
+    from discover_app.reader import is_paywalled
+
+    ld = '<script type="application/ld+json">{"@type": "NewsArticle", "isAccessibleForFree": %s}'
+    assert is_paywalled((ld % "false").encode())
+    assert is_paywalled(ld % '"False"')
+    assert is_paywalled('<div itemprop="isAccessibleForFree" content="false"></div>')
+    assert is_paywalled('<meta content="False" itemprop="isAccessibleForFree">')
+    assert not is_paywalled(ld % "true")
+    assert not is_paywalled(b"<p>isAccessibleForFree is a schema.org property</p>")
+
+
+_PLUS = (
+    '<html><head><script type="application/ld+json">{"isAccessibleForFree": false}</script>'
+    "</head><body><article>"
+    + "".join(
+        f"<p>Line {n} of the story tells what happened before the paywall.</p>" for n in range(12)
+    )
+    + "</article></body></html>"
+)
+
+
+async def test_a_paywalled_teaser_is_the_page(tmp_path, monkeypatch):
+    """A paywall's teaser is all there is: shown, not taken for "no article",
+    and no browser is opened for more."""
+    from discover_app import article
+
+    _plain_pages(monkeypatch, {"https://plus.ex/teaser": _PLUS.encode()})
+
+    async def never(llm, title, text):
+        return False
+
+    monkeypatch.setattr(article, "is_article", never)
+    opened = []
+    _fake_browser(monkeypatch, None, opened)
+    settings = _settings(tmp_path, browser_ws_url="ws://browser:3000/")
+    page = await article.get_page(settings, "https://plus.ex/teaser", "Story", object())
+    assert page is not None and page.article and page.paywall
+    assert opened == []
+
+
+_STUB = (
+    '<html><head><script type="application/ld+json">{"isAccessibleForFree": "False"}</script>'
+    "</head><body><article><p>One line before the paywall.</p></article></body></html>"
+)
+
+
+async def test_a_paywalled_page_without_a_teaser_keeps_its_paywall(tmp_path, monkeypatch):
+    """The page says it is paywalled but shows too little to read: nothing
+    for the reader, yet known to be a paywall, however the browser fares."""
+    from discover_app import article
+
+    _plain_pages(monkeypatch, {"https://plus.ex/stub": _STUB.encode()})
+    opened = []
+    _fake_browser(monkeypatch, None, opened)  # the browser fails
+    settings = _settings(tmp_path, browser_ws_url="ws://browser:3000/")
+    page = await article.get_page(settings, "https://plus.ex/stub", "Story", object())
+    assert page is not None and not page.article and page.paywall
+    assert opened == ["https://plus.ex/stub"]  # it was asked for more
+    check = await _check_page(settings, "https://plus.ex/stub", "Story", None)
+    assert not check.readable and check.paywall
+
+
+async def test_a_paywalled_page_without_a_teaser_is_stored_unreadable(tmp_path, monkeypatch):
+    from discover_app.pipeline import readable
+
+    _plain_pages(monkeypatch, {"https://plus.ex/stub": _STUB.encode()})
+    monkeypatch.setattr(readable, "check_page", _check_page)  # the real check
+    settings = _settings(tmp_path)
+    init_db(settings)
+    await readable.check_pages(settings, [(1, "https://plus.ex/stub", "Story")])
+    with connection(settings) as conn:
+        row = conn.execute("SELECT readable, paywall FROM page_checks").fetchone()
+    assert tuple(row) == (0, 1)
+
+
+async def test_page_checks_keep_the_paywall(tmp_path, monkeypatch):
+    from discover_app.pipeline import readable
+
+    settings = _settings(tmp_path)
+    init_db(settings)
+
+    async def check(settings, url, title, llm):
+        return readable.PageCheck(True, None, paywall=url.endswith("plus"))
+
+    monkeypatch.setattr(readable, "check_page", check)
+    items = [(1, "https://ex.com/plus", "A"), (2, "https://ex.com/free", "B")]
+    checks = await readable.check_pages(settings, items)
+    assert checks[1].paywall and checks[1].readable and not checks[2].paywall
+    assert (await readable.check_pages(settings, items[:1]))[1] == checks[1]  # from the table
+
+
+def test_a_paywalled_story_is_marked_and_its_reader_links_the_rest(tmp_path, monkeypatch):
+    from discover_app.pipeline.output import current_items
+    from discover_app.ui import _card
+
+    settings, client = _reader_app(tmp_path, monkeypatch, url="https://www.plus.ex/story")
+    with connection(settings) as conn:
+        _add_candidate(conn, 2, "https://free.ex/story", "Free", [0, 1.0, 0, 0])
+        conn.execute(
+            "INSERT INTO feed_items(rank, section, candidate_id, score, reason, cycle_ts) "
+            "VALUES(0, 'curated', 1, 0.9, '', 't1'), (1, 'curated', 2, 0.8, '', 't1')"
+        )
+        conn.execute("INSERT INTO meta(key, value) VALUES('last_cycle_ts', 't1')")
+        conn.execute(
+            "INSERT INTO page_checks(candidate_id, readable, paywall) VALUES(1, 1, 1), (2, 1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO articles(candidate_id, lang, body) VALUES(1, 'en', ?), (2, 'en', ?)",
+            ("<p>The first lines of the story.</p>", "<p>All of the free story.</p>"),
+        )
+        rows = [dict(row) for row in current_items(conn)]
+    plus, free = (_card(row, new_tab=False) for row in rows)
+    walled = '<span class="chip walled" title="Paywall">plus.ex</span>'
+    assert walled in plus and "Paywall" not in free and "walled" not in free
+
+    page = client.get("/read/1").text
+    assert "The first lines of the story." in page and walled in page
+    assert '<p class="paywall">' in page and "Continue at plus.ex" in page
+    assert '<a href="https://www.plus.ex/story" rel="noreferrer">' in page
+    assert 'class="paywall"' not in client.get("/read/2").text

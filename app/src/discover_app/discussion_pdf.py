@@ -86,6 +86,8 @@ def render_discussion(
     doc.ln(2)
     if item.get("url"):
         doc.link_line(item["url"], item["url"])
+    for label, link in item.get("sources") or []:
+        doc.link_line(f"{label}: {link}", link)
     info = " · ".join(
         part for part in (item.get("source"), (item.get("published_at") or "")[:10]) if part
     )

@@ -31,6 +31,7 @@ BATCH = 50
 _MAX_BACKOFF_S = 3600.0
 _LAST_TS_KEY = "link_views_last_updated_at"
 _PATH = "/api/archive/v1/link-views/{}"
+BY_CHARS = 64  # a turn's "by", the model that wrote it, is at most this long
 
 
 def _iso(moment: datetime) -> str:

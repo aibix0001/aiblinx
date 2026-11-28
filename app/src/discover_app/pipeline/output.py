@@ -19,8 +19,9 @@ def current_items(conn: sqlite3.Connection, section: str = "curated") -> list[sq
     return conn.execute(
         "SELECT f.rank, f.section, f.score, f.reason, f.candidate_id, "
         "f.cycle_ts, c.published_at, c.url, c.title, c.snippet, c.source, "
-        "c.image_url, c.description "
+        "c.image_url, c.description, COALESCE(p.paywall, 0) AS paywall "
         "FROM feed_items f JOIN candidates c ON c.id = f.candidate_id "
+        "LEFT JOIN page_checks p ON p.candidate_id = f.candidate_id "
         "WHERE f.section = ? "
         "AND f.cycle_ts = (SELECT value FROM meta WHERE key = 'last_cycle_ts') "
         "ORDER BY f.rank",

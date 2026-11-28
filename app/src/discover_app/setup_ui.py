@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 
+from .chat import CONTEXT_CHARS
 from .secondopinion import ANSWER_CHARS
 from .ui import HEAD_TAGS, THEME_CSS
 
@@ -146,6 +147,7 @@ def _second(second: dict | None) -> str:
             else '<option value="">Load the models first</option>',
         )
         .replace("__SO_ARTICLE__", str(second.get("article_chars", 0)))
+        .replace("__SO_LOCAL__", f"{CONTEXT_CHARS:,}")
         .replace("__SO_ANSWER__", str(second.get("answer_chars", ANSWER_CHARS)))
         .replace("__SO_OFF__", "" if on else " hidden")
         .replace(
@@ -173,7 +175,7 @@ _SECOND = """\
     <select id="so-model" aria-label="Model" style="flex: 1; min-width: 0;">__SO_MODEL__</select>
   </div>
   <label class="hint" for="so-article">Article text it gets, in characters (0: all of it;
-  the local model gets the first 40,000)</label>
+  the local model gets the first __SO_LOCAL__)</label>
   <input type="number" id="so-article" min="0" step="1000" value="__SO_ARTICLE__">
   <label class="hint" for="so-answer">Longest answer, in characters (1,000 to 16,000). The
   local model reads it with every later question.</label>

@@ -34,7 +34,7 @@ from openai import BadRequestError
 from . import browser
 from .clients.llm import LLMClient
 from .config import Settings
-from .reader import extract_blocks, find_video, load_html
+from .reader import extract_blocks, find_video, is_paywalled, load_html
 
 log = logging.getLogger(__name__)
 
@@ -49,10 +49,13 @@ _NO_THINKING = {"chat_template_kwargs": {"enable_thinking": False}}
 
 @dataclass(frozen=True)
 class Page:
-    """The HTML that holds the story: its article text, or else a video."""
+    """The HTML that holds the story: its article text, or else a video.
+    With neither, a page that says it is paywalled (``paywall`` without
+    ``article``): nothing to show, but known to be a paywall."""
 
     html: bytes
     article: bool
+    paywall: bool = False  # the page says its article is behind a paywall
 
 
 _cache: dict[str, tuple[float, Page | None]] = {}
@@ -137,27 +140,66 @@ async def _holds_article(page: bytes, url: str, title: str, llm: LLMClient | Non
     blocks = await asyncio.to_thread(extract_blocks, page, url, title)
     if not blocks:
         return False
-    if llm is None:
-        return True
+    if llm is None or is_paywalled(page):
+        return True  # a paywall's teaser is all the text there is
     text = html.unescape(re.sub(r"<[^>]+>", " ", " ".join(blocks)))
     return await is_article(llm, title, " ".join(text.split()))
 
 
-async def _rendered(settings: Settings, url: str, title: str, llm: LLMClient | None) -> Page | None:
+async def _rendered(
+    settings: Settings, url: str, title: str, llm: LLMClient | None, proxy: str | None
+) -> Page | None:
     """The page as the browser shows it, past its consent banner."""
-    async with browser.open_tab(settings, url) as tab:
+    async with browser.open_tab(settings, url, proxy) as tab:
         for clicks in range(MAX_CLICKS + 1):
             page = await tab.html()
             if await _holds_article(page, url, title, llm):
                 log.info("reader browser: article after %d click(s)", clicks)
-                return Page(page, True)
+                return Page(page, True, is_paywalled(page))
             if llm is None or clicks == MAX_CLICKS:
                 break
             choice = await accept_button(llm, await tab.buttons())
             if choice is None:
                 break
             await tab.click(choice)
-    return Page(page, False) if find_video(page) else None
+    if find_video(page):
+        return Page(page, False)
+    return Page(page, False, True) if is_paywalled(page) else None
+
+
+# READER_PROXY is checked with this page, which answers 204 to anyone, at
+# most once a minute; while the check fails, pages are fetched directly.
+PROXY_PROBE = "https://www.gstatic.com/generate_204"
+PROXY_CHECK_S = 60
+_PROXY_TIMEOUT_S = 5.0
+_proxy_checks: dict[str, tuple[float, bool]] = {}
+
+
+async def _proxy_works(proxy: str) -> bool:
+    """Whether a request through ``proxy`` gets out: the proxy is up and so
+    is its uplink (without one, the proxy answers with an error page)."""
+    try:
+        async with httpx.AsyncClient(proxy=proxy, timeout=_PROXY_TIMEOUT_S) as client:
+            return (await client.get(PROXY_PROBE)).status_code == 204
+    except httpx.HTTPError:
+        return False
+
+
+async def _proxy(settings: Settings) -> str | None:
+    """READER_PROXY while it works, else None: fetch directly."""
+    proxy = settings.reader_proxy
+    if not proxy:
+        return None
+    now = time.monotonic()
+    checked = _proxy_checks.get(proxy)
+    if checked is None or now - checked[0] >= PROXY_CHECK_S:
+        works = await _proxy_works(proxy)
+        if checked is not None and works != checked[1]:
+            log.warning("reader proxy %s", "back in use" if works else "down: fetching directly")
+        elif checked is None and not works:
+            log.warning("reader proxy down: fetching directly")
+        checked = _proxy_checks[proxy] = (now, works)
+    return proxy if checked[1] else None
 
 
 class Unreachable(Exception):
@@ -168,32 +210,43 @@ async def get_page(
     settings: Settings, url: str, title: str | None, llm: LLMClient | None = None
 ) -> Page | None:
     """The page holding the story at ``url``, or None when the reader can't
-    show it. Without ``llm`` the extractor alone decides what is an article
+    show it; a page that only says it is paywalled comes back without
+    ``article``. Without ``llm`` the extractor alone decides what is an article
     and no banner is clicked. Raises ``Unreachable`` when neither the plain
-    fetch nor the browser could load the page."""
+    fetch nor the browser could load the page, and when READER_PROXY is down
+    and the direct route finds no article."""
     now = time.monotonic()
     if (hit := _cache.get(url)) and now - hit[0] < CACHE_S:
         return hit[1]
     title = html.unescape(title or "")
+    proxy = await _proxy(settings)
     try:
-        plain = await load_html(url, settings.enrich_timeout_s)
+        plain = await load_html(url, settings.enrich_timeout_s, proxy)
         loaded = True
     except httpx.HTTPError:
         plain, loaded = None, False
     result: Page | None = None
     if plain and await _holds_article(plain, url, title, llm):
-        result = Page(plain, True)
+        result = Page(plain, True, is_paywalled(plain))
     elif plain and find_video(plain):
         result = Page(plain, False)
     elif settings.browser_ws_url and url.startswith(("http://", "https://")):
         try:
-            result = await _rendered(settings, url, title, llm)
+            result = await _rendered(settings, url, title, llm, proxy)
             loaded = True
         except (browser.PlaywrightError, TimeoutError) as exc:
-            # the browser is down or the page would not load there: unknown
+            # the browser is down or the page would not load there: unknown,
+            # unless the plain page already said it is paywalled
             log.warning("reader browser: %s", type(exc).__name__)
-            raise Unreachable(url) from exc
+            if not (plain and is_paywalled(plain)):
+                raise Unreachable(url) from exc
     if not loaded:
+        raise Unreachable(url)
+    if result is None and plain and is_paywalled(plain):
+        result = Page(plain, False, True)  # too little free text to show
+    if result is None and settings.reader_proxy and proxy is None:
+        # fetched directly while the proxy is down: a wall on this route
+        # may not stand on the proxy's, so "no article" is no verdict
         raise Unreachable(url)
     if len(_cache) >= _CACHE_SIZE:
         _cache.clear()

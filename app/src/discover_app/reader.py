@@ -77,6 +77,21 @@ _WHOLE = {"html", "body", "main", "article"}
 _WRAPPERS = {"a", "picture", "span", "noscript"}
 
 
+# Publishers mark paywalled articles for search engines with schema.org's
+# isAccessibleForFree, in JSON-LD or as microdata.
+_PAYWALL = re.compile(
+    rb'"isAccessibleForFree"\s*:\s*"?false\b'
+    rb'|itemprop=["\']isAccessibleForFree["\'][^>]*content=["\']false\b'
+    rb'|content=["\']false["\'][^>]*itemprop=["\']isAccessibleForFree\b',
+    re.I,
+)
+
+
+def is_paywalled(page: bytes | str) -> bool:
+    """Whether the page says its article is behind a paywall."""
+    return bool(_PAYWALL.search(page.encode() if isinstance(page, str) else page))
+
+
 class _NoReads(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         # uvicorn access records: (client, method, path, http version, status)
@@ -92,16 +107,19 @@ def hide_reads_from_access_log() -> None:
         access.addFilter(_NoReads())
 
 
-async def load_html(url: str, timeout_s: float) -> bytes | None:
+async def load_html(url: str, timeout_s: float, proxy: str | None = None) -> bytes | None:
     """The page's raw HTML, or None if the server answers with something that
     is not an HTML page. Raises ``httpx.HTTPError`` when the page could not be
-    loaded at all (timeout, dropped connection).
+    loaded at all (timeout, dropped connection). ``proxy``: the HTTP proxy
+    the request leaves through, if any.
     Bytes, not text: many pages declare their charset only in a <meta> tag,
     which trafilatura's own encoding detection reads."""
     if not url.startswith(("http://", "https://")):
         return None
     async with (
-        httpx.AsyncClient(headers=PAGE_HEADERS, timeout=timeout_s, follow_redirects=True) as client,
+        httpx.AsyncClient(
+            headers=PAGE_HEADERS, timeout=timeout_s, follow_redirects=True, proxy=proxy
+        ) as client,
         client.stream("GET", url) as resp,
     ):
         if resp.status_code != 200 or "html" not in resp.headers.get("content-type", ""):

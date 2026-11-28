@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.11.0
+
+- **A paywall without a teaser is still marked:** a page that says it is
+  paywalled but shows too little free text to read (a headline and one
+  sentence) now gets the red paywall chip on its card, and opens the
+  publisher's page at once. Before, it counted as plain unreadable and the
+  mark was lost.
+- **No wait for a page the build could not load:** a story whose page the
+  morning build got nothing from (a bot wall, a timeout) now opens the
+  publisher's page at once. Before, a page whose check ended as unknown
+  (as every blocked page does while `READER_PROXY` is down) was fetched
+  again on each click, and the reader showed nothing until that failed too.
+- **Paywalled stories are marked:** a story whose page says it is behind a
+  paywall (schema.org `isAccessibleForFree: false`) has a red source chip
+  on its card. The reader shows the free part and ends with a link to read on at
+  the publisher; before, it gave up and sent you to the publisher's page.
+  A paywalled original no longer replaces a story that retells it in full.
+- **Originals before rewrites:** when a story only retells another outlet's
+  article, the feed serves that article instead, found through the story's
+  own links or a search for its headline. When the reader can't show the
+  original (a paywall), the story stays and the reader names and links the
+  original under the headline, next to the primary source (the paper,
+  company post or filing) where one is linked. Sites that keep turning up
+  as originals are subscribed by the feed sync. `FIND_ORIGINALS=false`
+  turns it off.
+- **The reader proxy falls back:** while `READER_PROXY` is down (or its
+  uplink is), the reader fetches pages directly instead of failing. It
+  checks the proxy at most once a minute and logs when it goes down and
+  comes back. A page that fails on the direct route meanwhile counts as
+  unknown, so it is tried through the proxy again later.
+- **Reader fetches through a proxy (optional):** `READER_PROXY` sends every
+  page the reader loads, plain and in the browser, through an HTTP proxy.
+  On a home or mobile line it gets past bot walls that block datacenter
+  addresses: in a test on 93 pages the reader had given up on, the Atlantic,
+  CNBC, RTÉ, The Hindu and Perplexity came through, and Cloudflare sites
+  loaded in about 1 s instead of 8-14 s.
+- **Archived stories keep their discussion up to date:** the reader now
+  offers "Update PDF" for an archived story too, and the update keeps it in
+  Archive. Archiving with a discussion says whether its PDF reached
+  Linkwarden (the message was hidden before).
+- **Save works after a busy second opinion:** when one answer ran more than
+  nine searches, Save with the discussion failed (and so would the next
+  question). The first nine are now kept and the rest dropped.
+- **The reader chat remembers (optional):** with `READER_MEMORY_URL`
+  pointing at a memory-alpha project of its own, each chat message recalls
+  notes from earlier discussions. Ask the chat to remember something and it
+  stores a note ("Remembered: …" above its answer). Saving a discussion
+  stores a short summary of it; saving it again replaces that summary,
+  and Unsave deletes it. Remembered notes stay.
+- **Follow-up questions see earlier searches:** the reader page now sends an
+  answer's searches back with the history, as the server always expected.
+- **Longer articles in the reader chat:** the chat model now gets the first
+  160,000 characters of an article, up from 40,000.
+- **transcribix knows a second opinion:** a second opinion's turn in a
+  pushed discussion carries `by`, the model that wrote it.
+
 ## 0.10.0
 
 - **Second opinion in the reader chat:** set up an external model on any

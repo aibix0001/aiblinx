@@ -31,11 +31,16 @@ from .chat import (
     article_text,
     attach_pdf,
     find_job,
+    forget_saved,
+    recall,
+    remember_saved,
     start_job,
     story,
+    summary_memory_id,
     system_prompt,
 )
 from .clients.llm import LLMClient
+from .clients.memory import MemoryClient
 from .clients.miniflux import MinifluxClient
 from .clients.rss import subscribe
 from .clients.searxng import SearxngClient
@@ -63,6 +68,7 @@ from .models import (
     Topic,
     TopicUpdate,
 )
+from .pipeline import originals
 from .pipeline.cycle import run_cycle
 from .pipeline.feedback import (
     archive_candidate,
@@ -571,8 +577,9 @@ def create_app() -> FastAPI:
         settings = get_settings()
         with connection() as conn:
             row = conn.execute(
-                "SELECT id, url, title, image_url, source, published_at FROM candidates "
-                "WHERE id = ?",
+                "SELECT c.id, c.url, c.title, c.image_url, c.source, c.published_at, p.paywall, "
+                "p.readable FROM candidates c LEFT JOIN page_checks p ON p.candidate_id = c.id "
+                "WHERE c.id = ?",
                 (candidate_id,),
             ).fetchone()
             if row is None or not row["url"].startswith(("http://", "https://")):
@@ -587,6 +594,7 @@ def create_app() -> FastAPI:
             filed = conn.execute(
                 "SELECT section, pdf_turns, pdf_stale FROM saves WHERE url_key = ?", (key,)
             ).fetchone()
+            links = originals.sources(conn, candidate_id)
             own = (
                 "broad" if (section or served_section(conn, candidate_id)) == "broad" else "curated"
             )
@@ -600,12 +608,13 @@ def create_app() -> FastAPI:
                 "SELECT lang, body, title_tr, body_tr FROM articles WHERE candidate_id = ?",
                 (candidate_id,),
             ).fetchone()
-            # the build found nothing the reader can show: no wait for a refetch
-            checked_unreadable = conn.execute(
-                "SELECT 1 FROM page_checks WHERE candidate_id = ? AND readable = 0",
-                (candidate_id,),
-            ).fetchone()
         item = dict(row)
+        # The build's verdict on the page: 1 showable, 0 not, None unknown (it
+        # could not be loaded). The page is fetched now only when the build
+        # found something to show, or never tried: no wait for a refetch of a
+        # page it got nothing from.
+        readable = item.pop("readable")
+        fetch = readable == 1 or (readable is None and prepared is None)
         translation = None
         body = None
         text = True  # article text, not a video
@@ -618,9 +627,10 @@ def create_app() -> FastAPI:
                     "title": prepared["title_tr"],
                     "body": prepared["body_tr"],
                 }
-        elif not checked_unreadable:
+        elif fetch:
             page = await _page(settings, item)
             if page and page.article:
+                item["paywall"] = page.paywall
                 body = await asyncio.to_thread(
                     extract_article, page.html, item["url"], item["title"], item["image_url"]
                 )
@@ -652,6 +662,7 @@ def create_app() -> FastAPI:
                     "turns": filed["pdf_turns"] if filed else None,
                     "stale": bool(filed and filed["pdf_stale"]),
                 },
+                sources=links,
             ),
             headers={"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"},
         )
@@ -728,10 +739,15 @@ def create_app() -> FastAPI:
         async def answer():
             llm = LLMClient(settings)  # its own client: never queued behind the cycle
             searxng = SearxngClient(settings) if settings.searxng_url else None
+            memory = MemoryClient(settings) if settings.memory_enabled else None
             try:
                 text = await article_text(settings, item, body.lang, llm)
-                system = system_prompt(item, text, search=searxng is not None)
-                async for event in Chat(llm, searxng, system, body.messages).run():
+                notes = await recall(memory, item, body.messages[-1].content)
+                system = system_prompt(
+                    item, text, search=searxng is not None, notes=notes, remember=memory is not None
+                )
+                chat = Chat(llm, searxng, system, body.messages, memory=memory, item=item)
+                async for event in chat.run():
                     yield event
             except Exception as exc:  # noqa: BLE001 - the page shows it; never the text
                 log.warning("reader chat: the model call failed: %s", type(exc).__name__)
@@ -823,20 +839,25 @@ def create_app() -> FastAPI:
                 body.variant if body else None,
                 link_id=result.get("linkwarden_id"),
             )
+        remember_saved(settings, candidate_id, body.discussion if body else [])
         return CaptureResponse(**result)
 
     @app.delete("/feed/{candidate_id}/save", response_model=CaptureResponse)
     async def feed_unsave(candidate_id: int) -> CaptureResponse:
         """Undo Save: the story's links leave Linkwarden, its save and
-        ``saved`` signal leave the database (idempotent)."""
+        ``saved`` signal leave the database, its discussion summary leaves
+        the memory (idempotent)."""
+        settings = get_settings()
+        memory_id = summary_memory_id(settings, candidate_id)
         try:
-            result = await unsave_candidate(get_settings(), candidate_id)
+            result = await unsave_candidate(settings, candidate_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except httpx.HTTPError as exc:
             raise HTTPException(
                 status_code=502, detail=f"Linkwarden rejected the removal: {exc}"
             ) from exc
+        forget_saved(settings, memory_id)
         return CaptureResponse(**result)
 
     @app.post("/feed/{candidate_id}/promote", response_model=CaptureResponse)
@@ -889,6 +910,7 @@ def create_app() -> FastAPI:
                 body.variant if body else None,
                 link_id=result.get("linkwarden_id"),
             )
+        remember_saved(settings, candidate_id, body.discussion if body else [])
         return CaptureResponse(**result)
 
     @app.post("/feed/{candidate_id}/interest", response_model=FeedbackResponse)

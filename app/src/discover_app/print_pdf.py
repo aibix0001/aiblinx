@@ -125,6 +125,13 @@ def print_html(
     if url:
         quoted = html.escape(url, quote=True)
         head += f'<div class="meta"><a href="{quoted}">{html.escape(url)}</a></div>\n'
+    for label, link in item.get("sources") or []:
+        if href := _http(link):
+            quoted = html.escape(href, quote=True)
+            head += (
+                f'<div class="meta">{html.escape(label)}: '
+                f'<a href="{quoted}">{html.escape(href)}</a></div>\n'
+            )
     about = ""
     if item.get("summary"):
         about += f"<p>{html.escape(item['summary'])}</p>"

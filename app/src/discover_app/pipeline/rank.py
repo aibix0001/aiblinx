@@ -9,7 +9,9 @@ relevance floor, less the penalty of sites the reader cannot show
 (``readable.py``); drop copies of one story from other sites (``dedup.py``);
 then greedily select a diverse set with Maximal Marginal
 Relevance (Carbonell & Goldstein, 1998). The "broad" (Exploring)
-section is filled separately by the bandit in ``broad.py``.
+section is filled separately by the bandit in ``broad.py``. After selection,
+a story that retells another outlet's report gives way to it
+(``originals.py``).
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from .articles import _NO_THINKING
 from .broad import pick_broad_items
 from .dedup import duplicates, served_stories
 from .feedback import ignored_collections
+from .originals import REPLACED, apply_originals, record_originals
 from .profile import load_kept_pages
 from .readable import check_pages, is_stale, site_of, site_penalties
 
@@ -293,7 +296,8 @@ async def _select_curated(
         served = {
             row[0]
             for row in conn.execute(
-                "SELECT DISTINCT candidate_id FROM feed_items WHERE section = 'curated'"
+                "SELECT DISTINCT candidate_id FROM feed_items WHERE section = 'curated' "  # noqa: S608
+                "UNION " + REPLACED
             )
         }
         ids = list(pool.keys())
@@ -514,24 +518,48 @@ async def build_feed(settings: Settings | None = None, llm: LLMClient | None = N
         if stale:
             log.info("exploring: dropped %d stale picks", len(stale))
             broad = [pick for pick in broad if pick not in stale]
+        # A story that retells another outlet's report gives way to it, or is
+        # dropped when that report was served or is kept (originals.py).
+        outcomes = await apply_originals(settings, llm, [items[i] for i in order] + broad)
+
+        def served_as(candidate_id: int) -> int | None:
+            outcome = outcomes.get(candidate_id)
+            return outcome.serve if outcome else candidate_id
+
+        curated_rows = [
+            (cid, float(relevance[i]), reasons[i])
+            for i in order
+            if (cid := served_as(items[i]["id"])) is not None
+        ]
+        broad_rows = [
+            (cid, f"exploring: {pick['topic']}")
+            for pick in broad
+            if (cid := served_as(pick["id"])) is not None
+        ]
         with connection(settings) as conn:
             if not order and not broad:
                 log.warning(
                     "build_feed: no profile and no exploring topics yet, nothing to publish"
                 )
                 return 0
-            for rank, idx in enumerate(order):
+            if not curated_rows and not broad_rows:
+                # Every pick repeated a page served or kept before.
+                record_originals(conn, outcomes.values())
+                log.warning("build_feed: every pick was dropped, keeping previous feed")
+                return 0
+            for rank, (cid, score, reason) in enumerate(curated_rows):
                 conn.execute(
                     "INSERT INTO feed_items(rank, section, candidate_id, score, reason, cycle_ts) "
                     "VALUES(?, 'curated', ?, ?, ?, ?)",
-                    (rank, items[idx]["id"], float(relevance[idx]), reasons[idx], cycle_ts),
+                    (rank, cid, score, reason, cycle_ts),
                 )
-            for rank, pick in enumerate(broad):
+            for rank, (cid, reason) in enumerate(broad_rows):
                 conn.execute(
                     "INSERT INTO feed_items(rank, section, candidate_id, score, reason, cycle_ts) "
                     "VALUES(?, 'broad', ?, 0.0, ?, ?)",
-                    (rank, pick["id"], f"exploring: {pick['topic']}", cycle_ts),
+                    (rank, cid, reason, cycle_ts),
                 )
+            record_originals(conn, outcomes.values())
             set_meta(conn, "last_cycle_ts", cycle_ts)
         _log_metrics(
             curated_vectors=[vectors[i] for i in order],
@@ -543,5 +571,5 @@ async def build_feed(settings: Settings | None = None, llm: LLMClient | None = N
     finally:
         if owns_llm:
             await llm.aclose()
-    log.info("build_feed: wrote %d curated + %d broad items", len(order), len(broad))
-    return len(order) + len(broad)
+    log.info("build_feed: wrote %d curated + %d broad items", len(curated_rows), len(broad_rows))
+    return len(curated_rows) + len(broad_rows)

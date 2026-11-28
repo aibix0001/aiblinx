@@ -67,6 +67,11 @@ def prune_candidates(settings: Settings) -> int:
                 ids,
             )
             conn.execute(
+                f"DELETE FROM originals WHERE candidate_id IN ({placeholders}) "  # noqa: S608
+                f"OR report_candidate_id IN ({placeholders})",
+                ids + ids,
+            )
+            conn.execute(
                 f"DELETE FROM highlights WHERE candidate_id IN ({placeholders})",  # noqa: S608
                 ids,
             )

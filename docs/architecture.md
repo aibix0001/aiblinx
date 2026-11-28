@@ -204,13 +204,13 @@ followed like a chat answer; its first event names the model.
 
 The reply becomes a turn labelled "Second opinion · <model>". The local
 model reads it with the questions that follow, as a message from your side,
-and Save puts it into the PDF with that label. transcribix gets it as a
-plain assistant turn: contract v1 has no field for the model.
+and Save puts it into the PDF with that label. transcribix gets it as an
+assistant turn whose `by` names the model (cut to 64 characters).
 
 Two limits are set on the same page:
 
 - **Article text** (default 0: all of it). The local model gets the first
-  40,000 characters; when the article is longer, the prompt says so, and
+  160,000 characters; when the article is longer, the prompt says so, and
   the second model does not hold missing later facts against it.
 - **Longest answer** (default 8,000 characters, from 1,000 to 16,000). The
   local model reads the reply with every later question, and a chat turn may

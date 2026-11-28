@@ -86,8 +86,25 @@ _ICON_DOWN = (
 )
 
 
+def _sources(links: list[tuple[str, str]]) -> str:
+    """The line under the reader's headline: the original report, the primary
+    source, or the copy the story was found through, each linked by host.
+    "_" is escaped so the line can't hold a template placeholder."""
+    parts = []
+    for label, url in links:
+        href, host = _http(url), (urlsplit(url).hostname or "").removeprefix("www.")
+        if href and host:
+            parts.append(
+                f'<span>{html.escape(label)}: <a href="{html.escape(href, quote=True)}" '
+                f'rel="noreferrer">{html.escape(host)}</a></span>'
+            )
+    line = f'<p class="sources">{"".join(parts)}</p>\n' if parts else ""
+    return line.replace("_", "&#95;")
+
+
 def _meta(item: dict) -> str:
-    """Source chip, "Hacker News" and age: the line above a title."""
+    """Source chip, "Hacker News" and age: the line above a title. A
+    paywalled story's chip is red."""
     host = (urlsplit(item.get("url") or "").hostname or "").removeprefix("www.")
     meta = [html.escape(host)] if host else []
     if item.get("source") == "hackernews":
@@ -95,9 +112,13 @@ def _meta(item: dict) -> str:
     age = _age(item.get("published_at"))
     if age:
         meta.append(age)
+    chip = (
+        '<span class="chip walled" title="Paywall">'
+        if item.get("paywall")
+        else '<span class="chip">'
+    )
     return "".join(
-        f'<span class="chip">{m}</span>' if i == 0 and host else f"<span>{m}</span>"
-        for i, m in enumerate(meta)
+        f"{chip}{m}</span>" if i == 0 and host else f"<span>{m}</span>" for i, m in enumerate(meta)
     )
 
 
@@ -354,10 +375,12 @@ def render_reader(
     learn: bool = False,
     highlights: dict | None = None,
     pdf: dict | None = None,
+    sources: list[tuple[str, str]] | None = None,
 ) -> str:
     """The reader page: an article's extracted text, then save / more / less.
 
-    item: the candidate row (id, url, title, image_url, source, published_at).
+    item: the candidate row (id, url, title, image_url, source, published_at,
+    paywall). A paywalled story's teaser ends with a link to the rest.
     body: safe HTML from ``reader.extract_article``, inserted as is.
     promoted: None for "For you" items; for Exploring items whether the story
     is already a main interest (adds the Promote button).
@@ -374,7 +397,8 @@ def render_reader(
     highlights: the story's marks by text (``{"orig": [...], "tr": [...]}``)
     for the highlighter; None = no highlighter (a video).
     pdf: with ``linkwarden``, the saved link's PDF of ours: ``{"turns": n or
-    None, "stale": bool}``, for "Update PDF"."""
+    None, "stale": bool}``, for "Update PDF".
+    sources: ``(label, url)`` links shown under the headline (``originals.sources``)."""
     url = _http(item.get("url")) or "#"
     image = _http(item.get("image_url"))
     figure = (
@@ -408,6 +432,13 @@ def render_reader(
             f'<button class="icon-btn size" onclick="switchLang(this)" '
             f'aria-label="{_READ_IN[dst]}">{dst.upper()}</button>'
         )
+    host = html.escape((urlsplit(url).hostname or "").removeprefix("www."))
+    paywall = (
+        '<p class="paywall">The rest is behind a paywall. '
+        f'<a href="{html.escape(url, quote=True)}" rel="noreferrer">Continue at {host} ↗</a></p>'
+        if item.get("paywall") and url != "#"
+        else ""
+    ).replace("_", "&#95;")  # no placeholder can ride in on the host
     data, attach = "", ""
     if highlights is not None:
         data += json_script("hl-data", highlights)
@@ -432,6 +463,8 @@ def render_reader(
         .replace("__FIGURE__", figure)
         .replace("__LANGBTN__", lang_button)
         .replace("__HEADLINE__", headline)
+        .replace("__SOURCES__", _sources(sources or []))
+        .replace("__PAYWALL__", paywall)
         .replace("__TITLE__", title)
         .replace("__CHAT__", _chat(linkwarden, second) if chat else "")
         .replace("__CHATJS__", FORMAT_JS + CHAT_JS if chat else "")
@@ -583,6 +616,7 @@ body {
 .meta span + span::before { content: "·"; margin-right: 8px; }
 .meta .chip + span::before { content: none; margin: 0; }
 .chip { padding: 3px 8px; border-radius: 7px; background: var(--chip); color: var(--ink); }
+.meta .chip.walled { background: #E8636A; color: #FFFFFF; }  /* a paywall: CI coral */
 h2 { margin: 0; font-size: 22px; line-height: 1.18; font-weight: 680; letter-spacing: -0.01em; }
 h2 a { color: inherit; text-decoration: none; }
 .summary {
@@ -730,8 +764,9 @@ async function archive(btn) {
     const body = typeof saveBody === 'function' ? saveBody() : undefined;
     const result = await post(card.dataset.id, 'archive', body);
     markFiled(card.dataset.id, 'archive');
-    if (typeof saved === 'function') saved(result);
     toast('Archived, no effect on your feed');
+    // with a discussion: whether its PDF went along
+    if (typeof saved === 'function') saved(result, 'Archived');
   } catch (e) { toast('Could not archive: ' + e.message); }
   finally { btn.disabled = false; }
 }
@@ -1038,17 +1073,21 @@ function shownVariant() {
   const shown = document.querySelector('.article[data-variant]:not([hidden])');
   return shown ? shown.dataset.variant : 'orig';
 }
-function isSaved() { return document.querySelector('.end .save').classList.contains('on'); }
+// the PDF goes to the story's link where it is filed: Save or Archive
+function filedIn() {
+  const on = sel => document.querySelector(sel).classList.contains('on');
+  return on('.end .save') ? 'save' : on('.end .archive') ? 'archive' : null;
+}
 function updateAttach() {
   const btn = document.getElementById('attach');
-  btn.hidden = !(isSaved() && (pdfState.stale || chatTurns().length > (pdfState.turns || 0)));
+  btn.hidden = !(filedIn() && (pdfState.stale || chatTurns().length > (pdfState.turns || 0)));
 }
 function pdfChanged() { pdfState.stale = true; updateAttach(); }
 function saveBody() { return {discussion: chatTurns(), variant: shownVariant()}; }
 function pdfAttached() { pdfState.turns = chatTurns().length; pdfState.stale = false; }
-function saved(result) {
-  if (result.attached === true) { pdfAttached(); toast('Saved, with a PDF in Linkwarden'); }
-  else if (result.attached === false) toast('Saved, but the PDF could not be attached');
+function saved(result, done = 'Saved') {
+  if (result.attached === true) { pdfAttached(); toast(done + ', with a PDF in Linkwarden'); }
+  else if (result.attached === false) toast(done + ', but the PDF could not be attached');
   updateAttach();
 }
 async function attach(btn) {
@@ -1058,7 +1097,8 @@ async function attach(btn) {
     + 'Update it without that discussion?')) return;
   btn.disabled = true;
   try {
-    const result = await post(pdfStory, 'save', saveBody());
+    // Save would move an archived story out of Archive
+    const result = await post(pdfStory, filedIn(), saveBody());
     if (result.attached) { pdfAttached(); toast('PDF updated in Linkwarden'); }
     else toast('Could not update the PDF');
   } catch (e) { toast('Could not update the PDF: ' + e.message); }
@@ -1124,13 +1164,18 @@ async function check() {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({messages: turns, lang: chatLang()})}));
 }
-function showSearch(el, search) {
+// an answer's searches and stored notes, above its text
+function toolBox(el) {
   let box = el.querySelector('.searches');
   if (!box) {
     box = document.createElement('div'); box.className = 'searches';
     const who = el.querySelector('.who');  // a second opinion's label stays on top
     if (who) who.after(box); else el.prepend(box);
   }
+  return box;
+}
+function showSearch(el, search) {
+  const box = toolBox(el);
   const row = document.createElement('div');
   row.textContent = 'Searched: ' + search.query;
   for (const r of search.results) {
@@ -1139,6 +1184,12 @@ function showSearch(el, search) {
     a.textContent = r.title || r.url;
     row.append(a);
   }
+  box.append(row);
+}
+function showRemembered(el, note, ok = true) {
+  const box = toolBox(el);
+  const row = document.createElement('div');
+  row.textContent = (ok ? 'Remembered: ' : 'Could not remember: ') + note;
   box.append(row);
 }
 function chatLang() {
@@ -1161,7 +1212,8 @@ async function ask(ev) {
   box.focus({preventScroll: true});
   const mine = addTurn('user'); mine.textContent = question;
   box.value = '';
-  const history = turns.map(t => ({role: t.role, content: t.content, by: t.by}));
+  const history = turns.map(t => ({role: t.role, content: t.content, by: t.by,
+                                   searches: t.searches, remembered: t.remembered}));
   history.push({role: 'user', content: question});
   pending = {question, job: null}; store();
   await answer(fetch(`/read/${chatId}/chat`, {
@@ -1179,7 +1231,7 @@ async function answer(request, retry = true) {
   const bot = addTurn('bot'), text = document.createElement('div');
   text.className = 'text'; text.innerHTML = '<p class="wait">Thinking…</p>'; bot.append(text);
   if (checking) labelSecond(bot, SECOND);
-  const reply = {role: 'assistant', content: '', searches: []};
+  const reply = {role: 'assistant', content: '', searches: [], remembered: []};
   let failed = false, done = false, gone = false;
   try {
     const resp = await request;
@@ -1206,6 +1258,9 @@ async function answer(request, retry = true) {
           reply.searches.push({query: event.query, results: event.results});
           showSearch(bot, event);
           if (!reply.content) text.innerHTML = '<p class="wait">Reading the results…</p>';
+        } else if (event.type === 'remember') {
+          if (event.ok) reply.remembered.push(event.note);
+          showRemembered(bot, event.note, event.ok);
         } else if (event.type === 'error') { failed = true; }
         else if (event.type === 'done') { done = true; }
       }
@@ -1244,6 +1299,7 @@ function restoreChat() {
     const text = document.createElement('div');
     text.className = 'text'; text.innerHTML = fmt(turn.content); el.append(text);
     for (const search of turn.searches || []) showSearch(el, search);
+    for (const note of turn.remembered || []) showRemembered(el, note);
     if (turn.by) labelSecond(el, turn.by);
   }
   if (typeof updateAttach === 'function') updateAttach();
@@ -1588,6 +1644,10 @@ h1 { margin: 12px 0 0; font-size: 30px; line-height: 1.15; font-weight: 720;
 }
 .article .diagram-error svg { color: var(--muted); }
 main > .meta .chip { background: var(--card); }  /* on the page, not a card */
+.sources { margin: -6px 0 14px; font-size: 13px; color: var(--muted); }
+.sources span + span::before { content: "·"; margin: 0 8px; }
+.sources a { color: inherit; }
+.paywall { margin: 20px 0 0; font-size: 15px; color: var(--muted); }
 .article .lead { font-size: 1.05em; line-height: 1.5; }
 .article .video-info { margin: -4px 0 0; font-size: 0.79em; color: var(--muted); }
 .article .player {
@@ -1676,8 +1736,10 @@ aria-label="Larger text">A+</button>
 <main>
 <div class="meta">__META__</div>
 __HEADLINE__
+__SOURCES__
 __FIGURE__
 __BODY__
+__PAYWALL__
 __CHAT__
 <div class="end">
   __ATTACH__

@@ -83,6 +83,9 @@ class Settings(BaseSettings):
     # Feed sync: subscribe Miniflux to the site feeds of bookmarked domains
     feed_sync_min_links: int = Field(default=2, ge=1)  # bookmarks needed per domain
     feed_sync_per_cycle: int = Field(default=20, ge=0)  # discovery attempts per cycle
+    # Served stories a site must be the original report or primary source of
+    # before its feed is looked up (pipeline/originals.py)
+    feed_sync_min_originals: int = Field(default=3, ge=1)
     # Platforms whose homepage feed is not what the bookmarks point at
     feed_sync_exclude: list[str] = [
         "github.com",
@@ -98,6 +101,9 @@ class Settings(BaseSettings):
     hackernews_limit: int = Field(default=100, ge=1)
     # Exploring source; fetches run only for selected topics
     searxng_url: str = ""  # e.g. http://searxng:8080 (compose profile "searxng"); empty = off
+    # A story that retells another outlet's article gives way to it, and its
+    # primary source is linked (pipeline/originals.py); needs the chat model
+    find_originals: bool = True
     # Case-insensitive substrings; a matching title is dropped at ingestion
     # (advertorials: golem.de prefixes "Anzeige:", others use "Advertorial"/"Sponsored").
     ad_filter_patterns: list[str] = ["anzeige:", "advertorial", "sponsored"]
@@ -111,6 +117,13 @@ class Settings(BaseSettings):
     # Reader chat: talk about the story under its text, with web search when
     # SearXNG is set up; the discussion goes to Linkwarden as a PDF on save
     reader_chat: bool = True
+    # Reader chat memory: a memory-alpha MCP endpoint whose project holds the
+    # chat's long-term memory, e.g.
+    # http://memory-alpha:8765/mcp?project=aiblinx-reader&agent=aiblinx-reader-chat
+    # (its own project, never the developers' one). Recalled for each message;
+    # written when the user asks the chat to remember something, and as a
+    # summary when a discussion is saved. Empty = no memory.
+    reader_memory_url: str = ""
     # Reader learning: a story read in the reader (its text 20 s on screen, or
     # half of it scrolled past) is a small positive signal, READER_OPEN_WEIGHT
     # where a save or an upvote counts 1. Only stories the reader shows as
@@ -123,6 +136,10 @@ class Settings(BaseSettings):
     browser_ws_url: str = ""
     browser_concurrency: int = Field(default=3, ge=1)
     browser_timeout_s: float = Field(default=30.0, gt=0.0)
+    # Reader egress: an HTTP proxy (http://host:port) that the reader's page
+    # fetches, plain and in the browser, leave through. Bot walls block
+    # datacenter addresses that a home or mobile line passes. Empty = direct.
+    reader_proxy: str = ""
     # The PDF Save puts into the Linkwarden link (reader view with highlights,
     # then the discussion), printed in that browser. Over this size it is
     # printed again without images; Linkwarden's own upload limit
@@ -225,6 +242,11 @@ class Settings(BaseSettings):
         and cards carry no "why" line."""
         return self.llm_rerank and bool(self.llm_chat_model)
 
+    @property
+    def originals_enabled(self) -> bool:
+        """Finding originals needs the chat model to judge links and results."""
+        return self.find_originals and bool(self.llm_chat_model)
+
     @model_validator(mode="after")
     def validate_embedding_budgets(self) -> Settings:
         if self.embed_max_chars > self.embed_max_batch_chars:
@@ -245,6 +267,11 @@ class Settings(BaseSettings):
     def chat_enabled(self) -> bool:
         """The reader chat needs the chat model."""
         return self.reader_chat and bool(self.llm_chat_model)
+
+    @property
+    def memory_enabled(self) -> bool:
+        """The reader chat's memory needs the chat and a memory-alpha endpoint."""
+        return self.chat_enabled and bool(self.reader_memory_url)
 
     @property
     def transcribix_push_enabled(self) -> bool:

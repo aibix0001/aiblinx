@@ -36,6 +36,7 @@ import numpy as np
 
 from ..config import Settings
 from ..urls import norm_url
+from .originals import REPLACED
 from .readable import site_of
 
 
@@ -157,7 +158,12 @@ def pick_broad_items(
     stats = arm_stats(conn, settings.reader_open_weight if settings.reader_learn else 0.0)
     liked, disliked = explore_taste(conn)
     saved_urls = {norm_url(row[0]) for row in conn.execute("SELECT url FROM links")}
-    served = {row[0] for row in conn.execute("SELECT DISTINCT candidate_id FROM feed_items")}
+    served = {
+        row[0]
+        for row in conn.execute(
+            "SELECT DISTINCT candidate_id FROM feed_items UNION " + REPLACED  # noqa: S608
+        )
+    }
     pool: dict[str, list[sqlite3.Row]] = {}
     for topic in selected:
         rows = conn.execute(

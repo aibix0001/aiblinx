@@ -3,7 +3,8 @@
 A story is readable when the reader finds its article text or a video it
 plays itself (``article.get_page``: plain fetch, then the headless browser,
 with the chat model judging the text); otherwise the reader sends the user to
-the original page. At
+the original page. A page that says it is paywalled and shows too little to
+read is not readable, but keeps its paywall mark. At
 feed-build time each story on the shortlist is checked once (the result is
 kept in ``page_checks``), and every failure charges its site. A "site" is the
 host plus the page's first directory (``tagesschau.de/tagesthemen``), so a
@@ -99,6 +100,7 @@ def record_failure(conn: sqlite3.Connection, site: str, today: date | None = Non
 class PageCheck(NamedTuple):
     readable: bool
     published: date | None  # the page's own date, when it names one
+    paywall: bool = False  # the reader shows a paywall's teaser
 
 
 def page_date(page: bytes, url: str) -> date | None:
@@ -122,7 +124,9 @@ async def check_page(
     page = await get_page(settings, url, title, llm)
     if page is None:
         return PageCheck(False, None)
-    return PageCheck(True, await asyncio.to_thread(page_date, page.html, url))
+    # a paywalled page without a teaser to show is known, but not readable
+    readable = page.article or not page.paywall
+    return PageCheck(readable, await asyncio.to_thread(page_date, page.html, url), page.paywall)
 
 
 async def check_pages(
@@ -137,9 +141,11 @@ async def check_pages(
     with connection(settings) as conn:
         placeholders = ",".join("?" * len(ids))
         known = {
-            cid: PageCheck(bool(readable), date.fromisoformat(published) if published else None)
-            for cid, readable, published in conn.execute(
-                f"SELECT candidate_id, readable, published FROM page_checks "  # noqa: S608
+            cid: PageCheck(
+                bool(readable), date.fromisoformat(published) if published else None, bool(paywall)
+            )
+            for cid, readable, published, paywall in conn.execute(
+                f"SELECT candidate_id, readable, published, paywall FROM page_checks "  # noqa: S608
                 f"WHERE candidate_id IN ({placeholders})",
                 ids,
             )
@@ -162,9 +168,9 @@ async def check_pages(
                 result = PageCheck(False, None)  # broke in a way a reader page would too
             published = result.published.isoformat() if result.published else None
             conn.execute(
-                "INSERT OR REPLACE INTO page_checks(candidate_id, readable, published) "
-                "VALUES(?, ?, ?)",
-                (cid, int(result.readable), published),
+                "INSERT OR REPLACE INTO page_checks(candidate_id, readable, published, paywall) "
+                "VALUES(?, ?, ?, ?)",
+                (cid, int(result.readable), published, int(result.paywall)),
             )
             if not result.readable:
                 record_failure(conn, site_of(url))

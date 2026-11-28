@@ -179,7 +179,9 @@ CREATE TABLE IF NOT EXISTS saves (
     -- turns it holds (never their text; NULL = no PDF of ours), and whether
     -- the highlights changed since
     pdf_turns     INTEGER,
-    pdf_stale     INTEGER NOT NULL DEFAULT 0
+    pdf_stale     INTEGER NOT NULL DEFAULT 0,
+    memory_id     TEXT                          -- the discussion's summary in the
+                                                -- reader chat's memory (memory-alpha)
 );
 
 -- Highlighter marks in the reader, per story and per text they were made on
@@ -256,7 +258,28 @@ CREATE TABLE IF NOT EXISTS page_checks (
     candidate_id INTEGER PRIMARY KEY,
     readable     INTEGER NOT NULL,
     published    TEXT,  -- the page's own date (YYYY-MM-DD), when it names one
+    paywall      INTEGER NOT NULL DEFAULT 0,  -- the text is a paywall's teaser
     checked_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Stories examined for the outlet they retell (pipeline/originals.py), each
+-- once: 'swapped' gave its slot to the report, 'dropped' repeated a served
+-- or kept page, 'kept' stayed (with the report linked when one was found).
+CREATE TABLE IF NOT EXISTS originals (
+    candidate_id        INTEGER PRIMARY KEY,
+    report_url          TEXT,
+    report_candidate_id INTEGER,
+    primary_url         TEXT,
+    method              TEXT,                 -- 'link' | 'search' | NULL
+    outcome             TEXT NOT NULL,        -- 'kept' | 'swapped' | 'dropped'
+    checked_at          TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Served stories each host was the report or primary source of; outlives
+-- the candidate prune so the feed sync can follow sites that report first.
+CREATE TABLE IF NOT EXISTS original_hosts (
+    host    TEXT PRIMARY KEY,                 -- hostname without www.
+    stories INTEGER NOT NULL DEFAULT 0
 );
 
 -- Ranking penalty of sites the reader cannot show; it recovers 0.2 per
@@ -306,7 +329,9 @@ def init_db(settings: Settings | None = None) -> None:
             ("saves", "section TEXT NOT NULL DEFAULT 'curated'"),
             ("saves", "pdf_turns INTEGER"),
             ("saves", "pdf_stale INTEGER NOT NULL DEFAULT 0"),
+            ("saves", "memory_id TEXT"),
             ("page_checks", "published TEXT"),
+            ("page_checks", "paywall INTEGER NOT NULL DEFAULT 0"),
         ):
             try:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")

@@ -2,7 +2,9 @@
 
 Domains come from the pages the user keeps — the ``links`` mirror of
 Linkwarden (when connected), the local Saved list and upvoted pages — ranked
-by how often each site appears. Each domain is tried once and remembered in
+by how often each site appears. Sites that were the original report or
+primary source of at least ``FEED_SYNC_MIN_ORIGINALS`` served stories
+(``originals.py``) are added after them. Each domain is tried once and remembered in
 ``feed_domains``; a bounded number of new domains is tried per cycle because
 every discovery makes Miniflux fetch the remote site.
 
@@ -62,12 +64,21 @@ def pending_domains(settings: Settings) -> list[str]:
         counts = Counter(
             (urlsplit(url).hostname or "").removeprefix("www.") for url in pages.values()
         )
-    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        # Sites that were the original report or primary source of served
+        # stories (originals.py) are followed too.
+        originals = dict(conn.execute("SELECT host, stories FROM original_hosts").fetchall())
+    ranked = sorted(
+        set(counts) | set(originals),
+        key=lambda d: (-counts[d], -originals.get(d, 0), d),
+    )
     return [
         domain
-        for domain, n in ranked
+        for domain in ranked
         if domain
-        and n >= settings.feed_sync_min_links
+        and (
+            counts[domain] >= settings.feed_sync_min_links
+            or originals.get(domain, 0) >= settings.feed_sync_min_originals
+        )
         and domain not in exclude
         and domain not in tried
     ][: settings.feed_sync_per_cycle]

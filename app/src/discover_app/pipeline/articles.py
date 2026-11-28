@@ -10,8 +10,10 @@ table and toggles between them in place.
 
 Every served item is prepared whether or not it is ever opened, so the table
 says nothing about what was read. Each item is tried once: a page without
-prose (a video, a paywall) is stored without a body and the reader handles
-it live as before; a failed translation leaves the article untranslated.
+prose is stored without a body: the reader then fetches it on a click only
+when the build's check found something to show (a video), and otherwise sends
+the user to the original at once. A failed translation leaves the article
+untranslated.
 """
 
 from __future__ import annotations

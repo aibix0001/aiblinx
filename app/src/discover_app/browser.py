@@ -258,6 +258,11 @@ def _user_agent(version: str) -> str:
     )
 
 
+def _context_options(version: str, proxy: str | None) -> dict:
+    """A page's browser context: plain Chrome, through ``proxy`` if given."""
+    return {"user_agent": _user_agent(version), "proxy": {"server": proxy} if proxy else None}
+
+
 @asynccontextmanager
 async def _browser(settings: Settings) -> AsyncIterator[Browser]:
     """A browser of its own on the Playwright server, one of
@@ -280,12 +285,12 @@ async def _browser(settings: Settings) -> AsyncIterator[Browser]:
 
 
 @asynccontextmanager
-async def open_tab(settings: Settings, url: str) -> AsyncIterator[Tab]:
-    """``url`` loaded in a browser of its own, its consent banner accepted
-    when autoconsent knows how. Raises ``PlaywrightError`` when the browser
-    or the page can't be reached."""
+async def open_tab(settings: Settings, url: str, proxy: str | None = None) -> AsyncIterator[Tab]:
+    """``url`` loaded in a browser of its own, through ``proxy`` if given,
+    its consent banner accepted when autoconsent knows how. Raises
+    ``PlaywrightError`` when the browser or the page can't be reached."""
     async with _browser(settings) as browser:
-        context = await browser.new_context(user_agent=_user_agent(browser.version))
+        context = await browser.new_context(**_context_options(browser.version, proxy))
         await context.route("**/*", _skip_heavy)
         tab = Tab(context, await context.new_page(), settings.browser_timeout_s)
         await tab._autoconsent(settings.autoconsent_dir)
