@@ -66,6 +66,33 @@ def served_section(conn, candidate_id: int) -> str:
     return "broad" if row and row[0] == "broad" else "curated"
 
 
+def saved_keys(conn) -> set[str]:
+    """The pages the user keeps, as normalized URLs: every save, whether or
+    not it reached Linkwarden, and every mirrored Linkwarden link."""
+    keys = {row[0] for row in conn.execute("SELECT url_key FROM saves")}
+    return keys | {norm_url(row[0]) for row in conn.execute("SELECT url FROM links")}
+
+
+def kept_section(conn, settings: Settings, url_key: str) -> str | None:
+    """Where a story is kept: its save's section, else the section of the
+    collection a link saved by hand in Linkwarden is in. None when it is not
+    saved."""
+    save = conn.execute("SELECT section FROM saves WHERE url_key = ?", (url_key,)).fetchone()
+    if save is not None:
+        return save[0]
+    for link_url, collection_id in conn.execute(
+        "SELECT url, collection_id FROM links ORDER BY id DESC"
+    ):
+        if norm_url(link_url) != url_key:
+            continue
+        if collection_id is not None and collection_id == known_explore_collection(conn, settings):
+            return "broad"
+        if collection_id is not None and collection_id == known_archive_collection(conn, settings):
+            return "archive"
+        return "curated"
+    return None
+
+
 def _known_collection(conn, configured: int | None, key: str) -> int | None:
     if configured is not None:
         return configured

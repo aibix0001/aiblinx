@@ -11,14 +11,26 @@ B. When the story is a copy without a link to its report, or its page could
    not be read, the results of a SearXNG search for its headline go to the
    chat model, which picks the report among them.
 
+C. When the reader cannot show the story (it sits behind a paywall, its site
+   refuses the reader with a bot wall, or its page gave no article text) and
+   A and B found no report, the chat model writes a search query for the
+   story's event, and names the pages that report that event among the
+   results: the primary source (the own post of the company, project or
+   agency the story is about) and other outlets' reports. The first of them
+   the reader can show in full takes the story's slot.
+
 The model only picks numbers from the links or results it is shown; it never
 writes a URL. A report the reader can show takes the story's slot; one it
-cannot show (a paywall) is linked under the story's headline instead. The
-search goes one level deep: a report swapped in is not examined itself. Any
-failure keeps the story as it was.
+cannot show (a paywall) is linked under the story's headline instead, and so
+is one in a language other than German and English when the reader can show
+the story: it would be readable only in translation. A
+story that gave way to a report the reader can show (C) is linked under
+that report's headline. The search goes one level deep: a report swapped in is not
+examined itself. Any failure keeps the story as it was.
 
 Hosts that keep turning up as reports or primary sources are counted in
-``original_hosts`` for the feed sync (``feeds.py``).
+``original_hosts`` for the feed sync (``feeds.py``); a free report (C) is not the
+original and is not counted.
 """
 
 from __future__ import annotations
@@ -27,7 +39,7 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 import trafilatura
@@ -38,7 +50,10 @@ from ..clients.llm import LLMClient
 from ..clients.searxng import SearxngClient
 from ..config import Settings
 from ..db import connection
+from ..langs import third_language
+from ..reader import extract_blocks
 from ..urls import norm_url
+from .articles import body_lang
 from .readable import check_pages
 
 log = logging.getLogger(__name__)
@@ -221,8 +236,76 @@ async def judge_search(
     return _index(answer.get("report"), len(results))
 
 
+async def event_query(llm: LLMClient, title: str, snippet: str, url: str = "") -> str:
+    """A web search query for the event a story reports, in the chat model's
+    words: the story's own headline finds its copies and the posts that share
+    it, not what other outlets wrote. "" when the story reports no event.
+    Raises when the chat model fails."""
+    # The whole URL tells a tool's or a project's own page from a news story.
+    site = f"{url} — " if url else ""
+    prompt = (
+        "Write a web search query that finds other outlets' reports of the specific "
+        "event the news story below reports: four to eight keywords, the names, "
+        "organisations, places and things that identify the event, taken from the "
+        "story and in its language, without the outlet's name and without quotation "
+        "marks. An empty "
+        "string when the story reports no specific event: an opinion piece, a guide, "
+        "an essay, or a page that is itself the thing (a tool, a product, a project, "
+        'a repository, a video). Answer with only a JSON object {"query": <string>}.\n'
+        f"{_UNTRUSTED}\n###\n{site}{title} — {snippet}\n###"
+    )
+    schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string", "maxLength": 120}},
+        "required": ["query"],
+    }
+    query = (await _ask_json(llm, prompt, "event_query", schema)).get("query")
+    return " ".join(query.replace('"', " ").split())[:120] if isinstance(query, str) else ""
+
+
+async def judge_free(
+    llm: LLMClient, title: str, snippet: str, results: list[dict], url: str = ""
+) -> list[int]:
+    """The numbers of the results that report the event of a story the reader
+    cannot show, the primary source first; at most ``_FREE_TRIES``. Raises
+    when the chat model fails."""
+    listing = "\n".join(
+        f"{n}. {host_of(r['url'])} — {r['title']} — {r['snippet']}" for n, r in enumerate(results)
+    )
+    site = f"{url} — " if url else ""
+    prompt = (
+        "A news story that cannot be read on its own page is below, then numbered web "
+        "search results for its event. reports: the numbers of the results that report "
+        "the same specific event (one incident, one announcement, one release, one "
+        "decision): first the primary source, the own post, announcement or report of "
+        "the company, project or agency the story is about, then other outlets' news "
+        "articles, the most complete first; an empty list when no "
+        "result reports that event or when unsure. Never pick a social media post, a "
+        "video, a forum or link aggregator (such as Hacker News, Reddit or daily.dev), "
+        "a home page or a topic page. Answer with only a JSON object "
+        '{"reports": [<number>, ...]}.\n'
+        f"{_UNTRUSTED}\n###\nStory: {site}{title} — {snippet}\n\n"
+        f"Results:\n{listing}\n###"
+    )
+    schema = {
+        "type": "object",
+        "properties": {"reports": {"type": "array", "items": {"type": "integer"}}},
+        "required": ["reports"],
+    }
+    answer = await _ask_json(llm, prompt, "free_report", schema)
+    reports = answer.get("reports")
+    picks: list[int] = []
+    for value in reports if isinstance(reports, list) else []:
+        pick = _index(value, len(results))
+        if pick is not None and pick not in picks:
+            picks.append(pick)
+    return picks[:_FREE_TRIES]
+
+
 # Search results shown to the chat model.
 _RESULTS = 8
+# Reports of an unreadable story's event that are loaded to find a readable one.
+_FREE_TRIES = 3
 
 
 @dataclass(frozen=True)
@@ -231,7 +314,7 @@ class Found:
     report_title: str = ""
     report_snippet: str = ""
     primary_url: str | None = None
-    method: str | None = None  # 'link' | 'search'
+    method: str | None = None  # 'link' | 'search' | 'free' (stands in for the story)
 
 
 @dataclass(frozen=True)
@@ -251,6 +334,17 @@ async def _page(settings: Settings, url: str, title: str, llm: LLMClient) -> Pag
         return None
 
 
+async def _foreign(settings: Settings, found: Found, llm: LLMClient) -> bool:
+    """Whether the report is in a language other than German and English."""
+    page = await _page(settings, found.report_url, found.report_title, llm)
+    if page is None:
+        return False
+    blocks = await asyncio.to_thread(
+        extract_blocks, page.html, found.report_url, found.report_title
+    )
+    return third_language(body_lang("\n".join(blocks or [])))
+
+
 def page_title(page_html: bytes | str) -> str | None:
     """The page's own title (og:title or <title>)."""
     meta = trafilatura.extract_metadata(page_html)
@@ -258,10 +352,54 @@ def page_title(page_html: bytes | str) -> str | None:
 
 
 async def examine(
-    settings: Settings, llm: LLMClient, searxng: SearxngClient | None, story: dict
+    settings: Settings,
+    llm: LLMClient,
+    searxng: SearxngClient | None,
+    story: dict,
+    unreadable: bool = False,
 ) -> Found:
     """Look for the report ``story`` retells: its links first (A), then a
-    search for its headline (B)."""
+    search for its headline (B). For an ``unreadable`` story without one
+    (behind a paywall, on a site that refuses the reader, or without article
+    text), look for a report of the same event the reader can show (C)."""
+    found = await _original(settings, llm, searxng, story)
+    if found.report_url or not unreadable or searxng is None:
+        return found
+    try:
+        free = await _free_report(settings, llm, searxng, story)
+        return replace(free, primary_url=found.primary_url) if free else found
+    except Exception as exc:  # noqa: BLE001 - the story keeps what A and B found
+        log.warning("originals: the free-report search for %s failed: %s", story["url"], exc)
+        return found
+
+
+async def _free_report(
+    settings: Settings, llm: LLMClient, searxng: SearxngClient, story: dict
+) -> Found | None:
+    """Step C of ``examine``: a report of the story's event that the reader
+    can show in full, or None."""
+    title, snippet = story["title"] or "", story.get("snippet") or ""
+    query = await event_query(llm, title, snippet, story["url"])
+    if not query:
+        return None
+    own = host_of(story["url"])
+    results = [
+        r for r in await searxng.search(query, _RESULTS) if host_of(r["url"]) not in ("", own)
+    ]
+    if not results:
+        return None
+    for pick in await judge_free(llm, title, snippet, results, story["url"]):
+        result = results[pick]
+        page = await _page(settings, result["url"], result["title"] or title, llm)
+        if page is not None and page.article and not page.paywall:
+            return Found(result["url"], result["title"] or title, result["snippet"], None, "free")
+    return None
+
+
+async def _original(
+    settings: Settings, llm: LLMClient, searxng: SearxngClient | None, story: dict
+) -> Found:
+    """Steps A and B of ``examine``."""
     title = story["title"] or ""
     page = await _page(settings, story["url"], title, llm)
     verdict, links = None, []
@@ -330,6 +468,16 @@ async def apply_originals(
                 ids + ids,
             )
         }
+        # the reader shows a paywall's teaser at most, or nothing at all
+        unreadable = {
+            row[0]
+            for row in conn.execute(
+                "SELECT candidate_id FROM page_checks "  # noqa: S608
+                "WHERE (paywall = 1 OR readable = 0) "
+                f"AND candidate_id IN ({placeholders})",
+                ids,
+            )
+        }
     todo = [pick for pick in picks if pick["id"] not in seen]
     if not todo:
         return {}
@@ -341,7 +489,7 @@ async def apply_originals(
     async def one(story: dict) -> Found:
         async with semaphore:
             try:
-                return await examine(settings, llm, searxng, story)
+                return await examine(settings, llm, searxng, story, story["id"] in unreadable)
             except Exception as exc:  # noqa: BLE001 - the story stays as it is
                 log.warning("originals: examining %s failed: %s", story["url"], exc)
                 return Found()
@@ -386,16 +534,25 @@ async def apply_originals(
             outcome, serve = "kept", story["id"]
         elif report in taken or key in kept_urls or key in taken_urls:
             outcome, serve = "dropped", None
-        elif report in checks and checks[report].readable and not checks[report].paywall:
+        elif (
+            report in checks
+            and checks[report].readable
             # a paywall's teaser is no substitute for the whole story
+            and not checks[report].paywall
+            # nor is a translation for a story the reader can show
+            and (story["id"] in unreadable or not await _foreign(settings, f, llm))
+        ):
             outcome, serve = "swapped", report
             taken.add(report)
             taken_urls.add(key)
         else:
             outcome, serve = "kept", story["id"]
+        if outcome == "kept" and f.method == "free":
+            f = Found(primary_url=f.primary_url)  # no original to link under the headline
         outcomes[story["id"]] = Outcome(story["id"], serve, f, report, outcome)
     for o in outcomes.values():
-        if o.outcome == "swapped" and o.found.method == "link":
+        # a link names no title, and a search engine cuts a long one
+        if o.outcome == "swapped" and o.found.method in ("link", "free"):
             page = await _page(settings, o.found.report_url, o.found.report_title, llm)
             if page is not None and (title := page_title(page.html)):
                 with connection(settings) as conn:
@@ -430,7 +587,9 @@ def record_originals(conn: sqlite3.Connection, outcomes: Iterable[Outcome]) -> N
         )
         if o.outcome == "dropped":
             continue
-        for host in {host_of(url) for url in (f.report_url, f.primary_url) if url} - {""}:
+        # a free report (C) is not the outlet that reported first
+        report = None if f.method == "free" else f.report_url
+        for host in {host_of(url) for url in (report, f.primary_url) if url} - {""}:
             conn.execute(
                 "INSERT INTO original_hosts(host, stories) VALUES(?, 1) "
                 "ON CONFLICT(host) DO UPDATE SET stories = stories + 1",
@@ -438,13 +597,21 @@ def record_originals(conn: sqlite3.Connection, outcomes: Iterable[Outcome]) -> N
             )
 
 
-ORIGINAL, PRIMARY, FOUND_VIA = "Original", "Primary source", "Found via"
+# SQL: 1 when candidate ``c`` serves for a story the reader cannot show.
+STANDS_IN = (
+    "EXISTS(SELECT 1 FROM originals o WHERE o.report_candidate_id = c.id "
+    "AND o.outcome = 'swapped' AND o.method = 'free')"
+)
+
+ORIGINAL, PRIMARY, FOUND_VIA, PAYWALL = "Original", "Primary source", "Found via", "Paywall"
+BLOCKED, NO_TEXT = "Blocks the reader", "In place of"
 
 
 def sources(conn: sqlite3.Connection, candidate_id: int) -> list[tuple[str, str]]:
     """``(label, url)`` for the line under a served story's headline: the
     original it retells and its primary source, or for an original that was
-    swapped in, its primary source and the copy it was found through."""
+    swapped in, its primary source and the copy it was found through; for a
+    report that stands in for a story the reader cannot show, that story."""
     row = conn.execute(
         "SELECT report_url, primary_url FROM originals WHERE candidate_id = ? AND outcome = 'kept'",
         (candidate_id,),
@@ -452,12 +619,18 @@ def sources(conn: sqlite3.Connection, candidate_id: int) -> list[tuple[str, str]
     if row:
         return [(label, url) for label, url in ((ORIGINAL, row[0]), (PRIMARY, row[1])) if url]
     row = conn.execute(
-        "SELECT o.primary_url, c.url FROM originals o "
+        "SELECT o.primary_url, c.url, o.method, p.blocked, p.paywall FROM originals o "
         "LEFT JOIN candidates c ON c.id = o.candidate_id "
+        "LEFT JOIN page_checks p ON p.candidate_id = o.candidate_id "
         "WHERE o.report_candidate_id = ? AND o.outcome = 'swapped' "
         "ORDER BY o.checked_at LIMIT 1",
         (candidate_id,),
     ).fetchone()
     if not row:
         return []
-    return [(label, url) for label, url in ((PRIMARY, row[0]), (FOUND_VIA, row[1])) if url]
+    if row[2] != "free":
+        via = FOUND_VIA
+    else:
+        # a page that loaded without article text is neither walled nor blocked
+        via = BLOCKED if row[3] else NO_TEXT if row[4] == 0 else PAYWALL
+    return [(label, url) for label, url in ((PRIMARY, row[0]), (via, row[1])) if url]

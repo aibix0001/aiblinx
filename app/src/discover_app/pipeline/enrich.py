@@ -14,7 +14,9 @@ blocks bots (reuters.com) or hides its meta tags behind a consent wall
 from __future__ import annotations
 
 import asyncio
+import codecs
 import logging
+import re
 
 import httpx
 
@@ -35,6 +37,25 @@ PAGE_HEADERS = {
 }
 
 
+_META_CHARSET = re.compile(rb"<meta[^>]+charset=[\"']?([\w-]+)", re.I)
+
+
+def _decode(body: bytes, header: str | None) -> str:
+    """The page's text. A page that names its charset only in a <meta> tag
+    (Shift_JIS on Japanese sites) is no UTF-8; ``body`` may end inside a
+    character."""
+    if not header:
+        try:
+            return codecs.getincrementaldecoder("utf-8")().decode(body)
+        except UnicodeDecodeError:
+            declared = _META_CHARSET.search(body)
+            header = declared[1].decode() if declared else None
+    try:
+        return body.decode(header or "utf-8", errors="replace")
+    except LookupError:  # a charset Python does not know
+        return body.decode("utf-8", errors="replace")
+
+
 async def fetch_meta(client: httpx.AsyncClient, url: str) -> tuple[str | None, str | None]:
     """``(image_url, description)`` of one page; ``(None, None)`` on any failure."""
     if not url.startswith(("http://", "https://")):
@@ -48,7 +69,7 @@ async def fetch_meta(client: httpx.AsyncClient, url: str) -> tuple[str | None, s
                 body += chunk
                 if len(body) >= _MAX_BYTES or b"</head>" in body.lower():
                     break
-            page = body.decode(resp.encoding or "utf-8", errors="replace")
+            page = _decode(body, resp.charset_encoding)
             return page_meta(page, str(resp.url))
     except httpx.HTTPError as exc:
         log.info("enrich: %s failed: %s", url, exc)

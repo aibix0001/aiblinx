@@ -126,7 +126,8 @@ class LinkwardenClient:
         resp.raise_for_status()
 
     async def download_archive(self, link_id: int, fmt: int) -> bytes:
-        """One preserved file of the link (0 PNG / 1 JPEG screenshot, 2 PDF)."""
+        """One preserved file of the link (0 PNG / 1 JPEG screenshot, 2 PDF,
+        3 the readable copy as JSON: Readability's ``content`` HTML and more)."""
         resp = await self._client.get(f"/archives/{int(link_id)}", params={"format": fmt})
         resp.raise_for_status()
         return resp.content

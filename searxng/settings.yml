@@ -7,8 +7,11 @@
 #   only reachable on the compose network (no published port).
 #
 # The secret key below is overridden at runtime by SearXNG's own
-# SEARXNG_SECRET env support (settings_defaults) — the entrypoint never
-# rewrites a mounted settings file, which is why the :ro mount is safe.
+# SEARXNG_SECRET env support (settings_defaults).
+#
+# docker-compose.yml copies this file into the container at each start and,
+# when SEARXNG_PROXY is set, appends an `outgoing:` section with that proxy.
+# Do not add an `outgoing:` section here.
 
 use_default_settings: true
 

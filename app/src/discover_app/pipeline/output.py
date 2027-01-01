@@ -9,6 +9,7 @@ from feedgen.feed import FeedGenerator
 
 from ..config import Settings, get_settings
 from ..db import connection
+from .originals import STANDS_IN
 
 _REASON_MAX = 300  # length-cap LLM "why" text before rendering it verbatim
 
@@ -17,11 +18,14 @@ def current_items(conn: sqlite3.Connection, section: str = "curated") -> list[sq
     """Rows of the latest cycle only — feed_items keeps history for the
     served-item exclusion, readers see just the current feed."""
     return conn.execute(
-        "SELECT f.rank, f.section, f.score, f.reason, f.candidate_id, "
+        "SELECT f.rank, f.section, f.score, f.reason, f.candidate_id, "  # noqa: S608
         "f.cycle_ts, c.published_at, c.url, c.title, c.snippet, c.source, "
-        "c.image_url, c.description, COALESCE(p.paywall, 0) AS paywall "
+        "c.image_url, c.description, COALESCE(p.paywall, 0) AS paywall, "
+        "COALESCE(p.blocked, 0) AS blocked, "
+        f"{STANDS_IN} AS free, a.lang, a.title_tr "
         "FROM feed_items f JOIN candidates c ON c.id = f.candidate_id "
         "LEFT JOIN page_checks p ON p.candidate_id = f.candidate_id "
+        "LEFT JOIN articles a ON a.candidate_id = f.candidate_id "
         "WHERE f.section = ? "
         "AND f.cycle_ts = (SELECT value FROM meta WHERE key = 'last_cycle_ts') "
         "ORDER BY f.rank",

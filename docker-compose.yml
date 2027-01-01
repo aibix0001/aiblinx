@@ -26,9 +26,11 @@ services:
       LLM_CHAT_MODEL: ${LLM_CHAT_MODEL:-}
       LLM_RERANK: ${LLM_RERANK:-}
       LLM_EMBED_BASE_URL: ${LLM_EMBED_BASE_URL:-}
+      LLM_EMBED_TOKEN: ${LLM_EMBED_TOKEN:-}
       LLM_EMBED_MODEL: ${LLM_EMBED_MODEL:-}
       EMBED_DIM: ${EMBED_DIM:-}
       LLM_EMBED_INPUT_TYPE: ${LLM_EMBED_INPUT_TYPE:-}
+      LLM_EMBED_QUERY_PREFIX: ${LLM_EMBED_QUERY_PREFIX:-}
       LINKWARDEN_BASE_URL: ${LINKWARDEN_BASE_URL:-}
       LINKWARDEN_TOKEN: ${LINKWARDEN_TOKEN:-}
       LINKWARDEN_COLLECTION_ID: ${LINKWARDEN_COLLECTION_ID:-}
@@ -44,6 +46,8 @@ services:
       MINIFLUX_ADMIN_PASSWORD: ${MF_ADMIN_PASSWORD:-}
       FEED_SYNC_MIN_LINKS: ${FEED_SYNC_MIN_LINKS:-}
       FEED_SYNC_PER_CYCLE: ${FEED_SYNC_PER_CYCLE:-}
+      FEED_SYNC_MIN_ORIGINALS: ${FEED_SYNC_MIN_ORIGINALS:-}
+      FIND_ORIGINALS: ${FIND_ORIGINALS:-}
       HACKERNEWS_ENABLED: ${HACKERNEWS_ENABLED:-}
       HACKERNEWS_LIST: ${HACKERNEWS_LIST:-}
       SEARXNG_URL: ${SEARXNG_URL:-}
@@ -115,6 +119,9 @@ services:
       CREATE_ADMIN: "1"  # only creates the admin if it does not exist yet
       ADMIN_USERNAME: ${MF_ADMIN_USER:-}
       ADMIN_PASSWORD: ${MF_ADMIN_PASSWORD:-}
+      # Keep polling a feed that fails. By default Miniflux drops it after 3
+      # errors in a row until someone refreshes it by hand.
+      POLLING_PARSING_ERROR_LIMIT: "0"
     ports:
       - "8011:8080"
     healthcheck:
@@ -135,10 +142,23 @@ services:
       # required once the profile is on (SearXNG refuses its placeholder key):
       # openssl rand -hex 32
       SEARXNG_SECRET: ${SEARXNG_SECRET:-}
+      # optional: an HTTP proxy the requests to the search engines leave through
+      SEARXNG_PROXY: ${SEARXNG_PROXY:-}
+    # The settings SearXNG reads are written at each start: the committed file,
+    # plus the proxy when SEARXNG_PROXY is set. So no address is committed.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        cp /etc/searxng-base/settings.yml /etc/searxng/settings.yml || exit 1
+        if [ -n "$$SEARXNG_PROXY" ]; then
+          printf '\noutgoing:\n  proxies:\n    all://:\n      - "%s"\n' "$$SEARXNG_PROXY" >> /etc/searxng/settings.yml
+        fi
+        exec /usr/local/searxng/entrypoint.sh
     volumes:
-      # file-only, read-only: the container may write uwsgi.ini etc. inside
-      # /etc/searxng, which must not land in the repo checkout
-      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+      # file-only, read-only, outside /etc/searxng: the container writes its
+      # own files there, which must not land in the repo checkout
+      - ./searxng/settings.yml:/etc/searxng-base/settings.yml:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
       interval: 30s

@@ -158,6 +158,8 @@ def pick_broad_items(
     stats = arm_stats(conn, settings.reader_open_weight if settings.reader_learn else 0.0)
     liked, disliked = explore_taste(conn)
     saved_urls = {norm_url(row[0]) for row in conn.execute("SELECT url FROM links")}
+    # a save stays a candidate for the reader, also without Linkwarden
+    saved_urls |= {row[0] for row in conn.execute("SELECT url_key FROM saves")}
     served = {
         row[0]
         for row in conn.execute(

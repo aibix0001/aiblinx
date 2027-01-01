@@ -81,7 +81,7 @@ Everything beyond those is opt-in. Add profiles to `COMPOSE_PROFILES` in
 
 | Profile | What you get | Also set |
 |---|---|---|
-| `searxng` | The *Exploring* section, from private meta-search on topics you pick | `SEARXNG_URL=http://searxng:8080`, `SEARXNG_SECRET` (`openssl rand -hex 32`) |
+| `searxng` | The *Exploring* section, from private meta-search on topics you pick | `SEARXNG_URL=http://searxng:8080`, `SEARXNG_SECRET` (`openssl rand -hex 32`); optional `SEARXNG_PROXY` |
 | `miniflux` | A full RSS reader app for the feeds aiblinx subscribes to (otherwise it reads them itself) | `MF_DB_PASSWORD`, `MF_ADMIN_USER`, `MF_ADMIN_PASSWORD` (the API key is created for you) |
 | `ollama` | Local AI models instead of a hosted API | preset C in `.env.example`, then `docker compose exec ollama ollama pull bge-m3` |
 

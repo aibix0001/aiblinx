@@ -8,7 +8,8 @@ backoff for hosted providers is the SDK's retry on 429/5xx (``LLM_MAX_RETRIES``)
 
 Chat and embedding use separate client instances so the two can point at
 different endpoints (``LLM_EMBED_BASE_URL``). When that var is unset, the embed
-client falls back to ``LLM_BASE_URL``.
+client falls back to ``LLM_BASE_URL``. ``LLM_EMBED_TOKEN`` gives it its own key;
+unset, it sends ``LLM_TOKEN``.
 """
 
 from __future__ import annotations
@@ -44,21 +45,27 @@ class LLMClient:
         )
         self._embed_client = AsyncOpenAI(
             base_url=self.settings.llm_embed_base_url or self.settings.llm_base_url,
-            api_key=self.settings.llm_token or "unset",
+            api_key=self.settings.llm_embed_token or self.settings.llm_token or "unset",
             **limits,
         )
 
-    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+    async def embed_query(self, text: str) -> list[float]:
+        """The vector of a search query, to compare with stored pages: with
+        the model's query instruction in front (``LLM_EMBED_QUERY_PREFIX``),
+        and as ``query`` where the endpoint tells queries from passages."""
+        input_type = "query" if self.settings.llm_embed_input_type == "passage" else None
+        prefixed = self.settings.llm_embed_query_prefix + text
+        return (await self.embed([prefixed], input_type=input_type))[0]
+
+    async def embed(self, texts: Sequence[str], input_type: str | None = None) -> list[list[float]]:
         if not texts:
             return []
         # NVIDIA NeMo Retriever embedders require input_type (+ truncate); plain
         # OpenAI / Ollama embedders reject them, so only send when configured.
         kwargs: dict[str, Any] = {}
-        if self.settings.llm_embed_input_type:
-            kwargs["extra_body"] = {
-                "input_type": self.settings.llm_embed_input_type,
-                "truncate": "END",
-            }
+        input_type = input_type or self.settings.llm_embed_input_type
+        if input_type:
+            kwargs["extra_body"] = {"input_type": input_type, "truncate": "END"}
         async with self._sem:
             try:
                 resp = await self._embed_client.embeddings.create(

@@ -19,8 +19,9 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from openai import APIError, APIStatusError
 
-from . import secondopinion
+from . import chatmodel, secondopinion
 from .article import Page, Unreachable, get_page
 from .auth import feed_token, password_ok, require_login, set_session
 from .chat import (
@@ -46,6 +47,7 @@ from .clients.rss import subscribe
 from .clients.searxng import SearxngClient
 from .config import Settings, get_settings
 from .db import connection, get_meta, init_db
+from .find import QUERY_MAX_CHARS, find_links
 from .highlights import MarksRequest, load_marks, store_marks
 from .html_text import card_summary, strip_html
 from .icons import ICONS, MANIFEST
@@ -75,6 +77,7 @@ from .pipeline.feedback import (
     capture_candidate,
     explore_candidate,
     facet_query,
+    kept_section,
     mirror_facet_tags,
     promote_candidate,
     record_feedback,
@@ -93,6 +96,7 @@ from .reader import (
     hide_reads_from_access_log,
     video_body,
 )
+from .saved import open_link, open_save
 from .scheduler import build_scheduler
 from .setup_ui import render_login, render_setup
 from .signals import MAX_IDS as MAX_SIGNAL_IDS
@@ -256,7 +260,8 @@ def create_app() -> FastAPI:
             saves = [
                 dict(row)
                 for row in conn.execute(
-                    "SELECT url, title FROM saves ORDER BY id DESC LIMIT ?", (_SAVED_LIST_MAX,)
+                    "SELECT id, url, title FROM saves ORDER BY id DESC LIMIT ?",
+                    (_SAVED_LIST_MAX,),
                 )
             ]
             has_profile = conn.execute("SELECT COUNT(*) FROM profile").fetchone()[0] > 0
@@ -347,11 +352,13 @@ def create_app() -> FastAPI:
             linkwarden=settings.linkwarden_enabled,
             miniflux=miniflux_configured(settings),
             chat_model=settings.llm_chat_model if settings.rerank_enabled else "",
+            default_model=settings.llm_chat_model,
             embed_model=settings.llm_embed_model,
             password_on=bool(settings.app_password),
             atom_url=f"{atom_url}?token={token}" if token else atom_url,
             has_feed=has_feed,
             second=_second_settings(settings),
+            reader_chat=chatmodel.load(settings) if settings.chat_enabled else None,
         )
 
     @app.post("/setup/import", response_model=ImportResponse)
@@ -409,8 +416,11 @@ def create_app() -> FastAPI:
         picker. An empty token means the stored one, for its own address
         only."""
         token = body.token or secondopinion.stored_token(get_settings(), body.url)
+        return await _models(body.url, token)
+
+    async def _models(url: str, token: str) -> dict:
         try:
-            return {"models": await secondopinion.list_models(body.url, token)}
+            return {"models": await secondopinion.list_models(url, token)}
         except httpx.HTTPStatusError as exc:
             raise HTTPException(
                 status_code=502, detail=f"the endpoint answered {exc.response.status_code}"
@@ -433,6 +443,35 @@ def create_app() -> FastAPI:
     @app.delete("/setup/second-opinion", status_code=204, include_in_schema=False)
     def second_opinion_clear() -> Response:
         secondopinion.clear(get_settings())
+        return Response(status_code=204)
+
+    @app.get("/setup/chat-model/models", include_in_schema=False)
+    async def chat_models() -> dict:
+        """The models the configured endpoint offers, for the setup page's
+        picker of the reader chat's model."""
+        settings = get_settings()
+        return await _models(settings.llm_base_url, settings.llm_token)
+
+    @app.put("/setup/chat-model", status_code=204, include_in_schema=False)
+    async def chat_model_save(body: chatmodel.ChatModel) -> Response:
+        """Use this model for the reader chat, once it has answered a test
+        message; an empty one goes back to the default."""
+        settings = get_settings()
+        if body.model:
+            llm = LLMClient(chatmodel.chat_settings(settings, body.model))
+            try:
+                problem = "" if await chatmodel.answers(llm) else "it sent an empty answer"
+            except TimeoutError:
+                problem = f"no answer within {chatmodel.TRY_TIMEOUT_S:.0f} seconds"
+            except APIStatusError as exc:
+                problem = f"the endpoint answered {exc.status_code}"
+            except (APIError, httpx.HTTPError) as exc:
+                problem = type(exc).__name__
+            finally:
+                await llm.aclose()
+            if problem:
+                raise HTTPException(status_code=502, detail=f"{body.model}: {problem}")
+        chatmodel.store(settings, body.model)
         return Response(status_code=204)
 
     @app.post("/setup/build", status_code=202)
@@ -560,10 +599,39 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=422, detail=f"at most {MAX_SIGNAL_IDS} linkwarden_ids")
         return link_signals(settings, ids)
 
+    @app.get("/find")
+    async def find(q: Annotated[str, Query(max_length=QUERY_MAX_CHARS)] = "") -> dict:
+        """The saved Linkwarden links that fit ``q``, by meaning and by word,
+        best first (the search box of the Saved panel)."""
+        settings = get_settings()
+        llm = LLMClient(settings)  # its own client: never queued behind the cycle
+        try:
+            return await find_links(settings, llm, q)
+        finally:
+            await llm.aclose()
+
     # Feedback endpoints share the read endpoints' exposure model (personal
     # deployment): they mutate only local feedback state / the user's own
     # Linkwarden, and the PR-2 HTML page must be able to call them without a
     # token dance. ADMIN_TOKEN stays reserved for credit-spending admin routes.
+
+    def _to_reader(target: str | None) -> RedirectResponse:
+        if target is None:
+            raise HTTPException(status_code=404, detail="no such item")
+        return RedirectResponse(target, status_code=302, headers={"Cache-Control": "no-store"})
+
+    @app.get("/read/saved/{save_id}", include_in_schema=False)
+    async def read_saved(save_id: int) -> RedirectResponse:
+        """A row of the Saved list, opened in the reader. A save whose feed
+        item is gone gets one again: its page is fetched once and the text
+        kept (``saved.py``)."""
+        return _to_reader(await open_save(get_settings(), save_id))
+
+    @app.get("/read/link/{link_id}", include_in_schema=False)
+    async def read_link(link_id: int) -> RedirectResponse:
+        """A Linkwarden link (a hit of ``/find``), opened in the reader the
+        same way, also when it was saved by hand and never was in the feed."""
+        return _to_reader(await open_link(get_settings(), link_id))
 
     @app.get("/read/{candidate_id}", response_class=HTMLResponse, include_in_schema=False)
     async def read(
@@ -577,8 +645,10 @@ def create_app() -> FastAPI:
         settings = get_settings()
         with connection() as conn:
             row = conn.execute(
-                "SELECT c.id, c.url, c.title, c.image_url, c.source, c.published_at, p.paywall, "
-                "p.readable FROM candidates c LEFT JOIN page_checks p ON p.candidate_id = c.id "
+                "SELECT c.id, c.url, c.title, c.image_url, c.source, c.published_at, "  # noqa: S608
+                "p.paywall, p.blocked, "
+                f"p.readable, {originals.STANDS_IN} AS free "
+                "FROM candidates c LEFT JOIN page_checks p ON p.candidate_id = c.id "
                 "WHERE c.id = ?",
                 (candidate_id,),
             ).fetchone()
@@ -590,22 +660,25 @@ def create_app() -> FastAPI:
                 "ORDER BY id DESC LIMIT 1",
                 (key,),
             ).fetchone()
-            # the one button that files the story on the other side
             filed = conn.execute(
-                "SELECT section, pdf_turns, pdf_stale FROM saves WHERE url_key = ?", (key,)
+                "SELECT pdf_turns, pdf_stale FROM saves WHERE url_key = ?", (key,)
             ).fetchone()
+            # a link saved by hand in Linkwarden is kept as well
+            kept_in = kept_section(conn, settings, key)
             links = originals.sources(conn, candidate_id)
             own = (
                 "broad" if (section or served_section(conn, candidate_id)) == "broad" else "curated"
             )
+            # the one button that files the story on the other side
             if own == "broad":
-                promoted, explored = bool(filed and filed[0] == "curated"), None
+                promoted, explored = kept_in == "curated", None
             else:
-                promoted, explored = None, bool(filed and filed[0] == "broad")
-            saved = bool(filed and filed[0] == own)
-            archived = bool(filed and filed[0] == "archive")
+                promoted, explored = None, kept_in == "broad"
+            saved = kept_in == own
+            archived = kept_in == "archive"
             prepared = conn.execute(
-                "SELECT lang, body, title_tr, body_tr FROM articles WHERE candidate_id = ?",
+                "SELECT lang, body, title_tr, body_tr, title_de, body_de FROM articles "
+                "WHERE candidate_id = ?",
                 (candidate_id,),
             ).fetchone()
         item = dict(row)
@@ -621,11 +694,13 @@ def create_app() -> FastAPI:
         if prepared and prepared["body"]:
             # prepared at cycle time: no fetch from the publisher now
             body = prepared["body"]
-            if prepared["body_tr"]:
+            if prepared["body_tr"] or prepared["body_de"]:
                 translation = {
                     "lang": prepared["lang"],
                     "title": prepared["title_tr"],
                     "body": prepared["body_tr"],
+                    "title_de": prepared["title_de"],
+                    "body_de": prepared["body_de"],
                 }
         elif fetch:
             page = await _page(settings, item)
@@ -656,7 +731,10 @@ def create_app() -> FastAPI:
                 translation=translation,
                 chat=settings.chat_enabled,
                 second=_second_model(settings),
-                learn=settings.reader_learn and text,
+                # a read of a kept story teaches nothing: the profile counts
+                # reads only where there is no save, and a link saved by hand
+                # has no save event to tell it so
+                learn=settings.reader_learn and text and kept_in is None,
                 highlights=load_marks(settings, candidate_id) if text else None,
                 pdf={
                     "turns": filed["pdf_turns"] if filed else None,
@@ -738,6 +816,7 @@ def create_app() -> FastAPI:
 
         async def answer():
             llm = LLMClient(settings)  # its own client: never queued behind the cycle
+            talk = LLMClient(chatmodel.chat_settings(settings, chatmodel.load(settings)))
             searxng = SearxngClient(settings) if settings.searxng_url else None
             memory = MemoryClient(settings) if settings.memory_enabled else None
             try:
@@ -746,7 +825,7 @@ def create_app() -> FastAPI:
                 system = system_prompt(
                     item, text, search=searxng is not None, notes=notes, remember=memory is not None
                 )
-                chat = Chat(llm, searxng, system, body.messages, memory=memory, item=item)
+                chat = Chat(talk, searxng, system, body.messages, memory=memory, item=item)
                 async for event in chat.run():
                     yield event
             except Exception as exc:  # noqa: BLE001 - the page shows it; never the text
@@ -754,6 +833,7 @@ def create_app() -> FastAPI:
                 yield {"type": "error"}
             finally:
                 await llm.aclose()
+                await talk.aclose()
                 if searxng is not None:
                     await searxng.aclose()
             yield {"type": "done"}

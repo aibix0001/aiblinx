@@ -1,5 +1,118 @@
 # Changelog
 
+## 0.12.0
+
+- **Pick the reader chat's model:** the setup page lists the models your
+  endpoint offers. A model must answer a test message before it is saved, and
+  the next chat message uses it, without a restart. Ranking and translation
+  stay on `LLM_CHAT_MODEL`.
+- **A readable story no longer gives way to a foreign original.** When the
+  original report is in neither German nor English, the story stays and the
+  original is linked under its headline.
+- **Fixed: some engines rejected the request for translations and scores.**
+  They refuse a reply schema that is a list at its top level. aiblinx then
+  asked again without the schema, which took longer. The list now sits in an
+  object, which vLLM accepts as well.
+- **Fixed: a card's summary was garbled.** Some sites, mostly Japanese ones,
+  name their text encoding only inside the page. It is now read there.
+- **Fixed: cookie dialogs in the article text.** The reader could take a
+  consent dialog's legal text for part of the article, and then mistake the
+  article's language. It also could not read plain Japanese and Chinese pages
+  at all, because their sentences end in marks it did not know.
+- **Fixed: a feed stayed silent for good after a short outage.** Miniflux
+  gave up on a feed after three failed fetches, until someone refreshed it by
+  hand. It now keeps trying.
+- **Fixed: two settings had no effect.** Docker Compose did not pass
+  `FIND_ORIGINALS` and `FEED_SYNC_MIN_ORIGINALS` to the app.
+- **Fixed: a story came up again under another link days later.** The feed
+  asks the chat model whether a story repeats one it has shown. Now and then
+  the model skipped a pair in its reply, and all later answers went to the
+  wrong stories: repeats came through, and new stories were dropped. Each
+  answer now names its pair. A story once recognised as a repeat also stays
+  out for good.
+- **Fixed: a story that links to a document opened the original page.** When
+  a headline comments on a policy, a law or a changelog, the reader took
+  that document for the wrong text. It now shows it.
+- **Fixed: a linked social media post was buried in its thread.** The
+  reader started with whatever post came first on the page, so the headline
+  seemed to belong to another story. It now starts with the linked post. The
+  other posts follow under "Thread", without like counts and dates.
+- **Fixed: articles the reader could not find on some news sites.** On a
+  page that lists other stories next to the article, the reader took the
+  list for the article and then showed nothing. It now reads past such
+  lists.
+- **A readable page in place of a story without reader text:** when a
+  story's page gives the reader no text, the feed now looks for a page of
+  the same event that it can show, as it does for a paywalled story. It
+  prefers the primary source, such as the company's own post, over another
+  outlet's report. The story is linked under the headline as "In place of".
+  A tool, a product page or a video keeps its slot.
+- **Stories in other languages are read in English and German:** a story
+  in a language other than German or English, such as Dutch or French, is
+  now translated into both. It opens in English, and the DE / EN button
+  switches to German. A cyan chip, for example "NL → EN", marks the text as a
+  translation and names the original language on hover. The feed card shows
+  the English title. Language detection no longer takes a Dutch story for
+  English.
+- **A missed morning run is made up:** when the app was down at the time of
+  the daily run, or stopped while it ran, the feed stayed a day old. The app
+  now notices this when it starts and builds the feed then.
+- **Stories on sites that refuse the reader:** a site that turns the reader
+  away (a bot wall, such as the one in front of some newspapers) is now
+  treated like a paywall. The feed serves another outlet's free report of the
+  same event in the story's place and links the story under the headline;
+  when there is none, the story's chip is red, so it is clear before the
+  click that it opens the original page.
+- **Fixed: translations of quoted mail threads.** Paragraphs that hold only a
+  sign, such as the `>` lines of a quoted mail, are no longer sent to the
+  model. In a long run of them the model wrote one too many, and every later
+  paragraph got its neighbour's translation.
+- **Fixed: translated articles with missing paragraphs.** With Qwen4 a
+  translation could lose a paragraph's quotation, or a whole stretch of
+  paragraphs, and still be stored. The request now tells the model how to
+  write quotation marks, which removes the cause, and a reply that lost a
+  paragraph's text is asked again instead of being kept.
+- **Search through a proxy:** `SEARXNG_PROXY` sends SearXNG's requests to the
+  search engines through an HTTP proxy, for hosts whose own address the
+  engines rate-limit. Empty = direct, as before.
+- **Own key for the embedding endpoint:** `LLM_EMBED_TOKEN` gives an embedding
+  endpoint that is not the chat endpoint its own key. Without it `LLM_TOKEN`
+  is sent to both, as before.
+- **Steadier ranking with strict local models:** the model's scores are now
+  requested as a fixed-length JSON array (where the endpoint supports JSON
+  schemas). A model can no longer answer with broken or empty output and leave
+  a batch of stories unscored.
+- **Reader chat:** a sentence the model writes before it searches ("I'll search
+  for…") no longer runs into the answer.
+- **Fixed: discussion summaries never reached the reader memory.** The
+  summary of a saved discussion failed on every save (the switch that turns
+  the model's reasoning off was passed the wrong way). Discussions saved from
+  now on are summarized again; earlier ones are stored on the next "Update PDF".
+- **A saved story keeps its reader:** rows of the Saved list and search hits
+  now open the reader, not the original page. A saved story is no longer
+  pruned after 14 days: its text, its translation and its highlights stay
+  until you unsave it. Stories saved before this change, and links saved by
+  hand in Linkwarden, come back on the first open: the page is fetched once
+  and kept, and the translation is there a minute later. When the page is
+  gone, the reader shows the copy Linkwarden made when the link was saved.
+  A link saved by hand shows as saved in the reader.
+- **Find a saved story:** the Saved panel has a search box (with Linkwarden
+  connected). It finds saved links by meaning ("I read something about a
+  supply chain attack on a Python package") and by word, over the full text
+  of the pages Linkwarden keeps, and shows title, site, date, an excerpt and
+  a link to the Linkwarden entry. `GET /find?q=` returns the same as JSON.
+  For Qwen3-Embedding and E5 models set `LLM_EMBED_QUERY_PREFIX` (see
+  `.env.example`); without it the search by meaning is clearly worse.
+- **A free report instead of a paywalled story:** when a story picked for the
+  feed sits behind a paywall, the build now searches for another outlet's
+  report of the same event and serves the first one the reader can show in
+  full. The paywalled page stays one click away: the reader links it under
+  the headline as "Paywall", its host on the red chip. When no free report
+  is found, the paywalled story stays in the feed with its red chip. Needs
+  SearXNG and the chat model, like the search for originals. The free report
+  is served under its page's own title, not the search result's cut-off one.
+  Its source chip is blue, on the card and in the reader.
+
 ## 0.11.0
 
 - **A paywall without a teaser is still marked:** a page that says it is

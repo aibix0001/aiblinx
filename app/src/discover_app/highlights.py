@@ -18,7 +18,9 @@ from .db import connection
 from .linkviews import HIGHLIGHT_DELAY_S, queue_put
 from .urls import norm_url
 
-Variant = Literal["orig", "tr"]
+# the original, its translation, and the German version of a story in a third
+# language (whose "tr" is the English one)
+Variant = Literal["orig", "tr", "de"]
 MAX_MARKS = 500
 
 
@@ -46,8 +48,8 @@ _FIELDS = ("color", "start", "end", "quote", "prefix", "suffix")
 
 
 def load_marks(settings: Settings, candidate_id: int) -> dict[str, list[dict]]:
-    """The story's marks by text: ``{"orig": [...], "tr": [...]}``."""
-    marks: dict[str, list[dict]] = {"orig": [], "tr": []}
+    """The story's marks by text: ``{"orig": [...], "tr": [...], "de": [...]}``."""
+    marks: dict[str, list[dict]] = {"orig": [], "tr": [], "de": []}
     with connection(settings) as conn:
         for row in conn.execute(
             "SELECT variant, color, start, end, quote, prefix, suffix FROM highlights "

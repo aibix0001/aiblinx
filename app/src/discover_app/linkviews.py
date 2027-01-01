@@ -127,7 +127,7 @@ def build_payload(settings: Settings, row) -> dict | None:
             (save["url"],),
         ).fetchone()
         collection_id = save_collection(conn, settings, row["linkwarden_id"], save["section"])
-    marks = load_marks(settings, cand["id"]) if cand is not None else {"orig": [], "tr": []}
+    marks = load_marks(settings, cand["id"]) if cand is not None else {}
     saved_at = datetime.strptime(save["created_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
     return {
         "v": 1,
@@ -137,12 +137,13 @@ def build_payload(settings: Settings, row) -> dict | None:
         "lang": cand["lang"] if cand is not None else None,
         "collection_id": collection_id,
         "section": save["section"],
-        "source": cand["source"] if cand is not None else None,
+        # "" is a story brought back for the reader (saved.py): no feed source
+        "source": (cand["source"] or None) if cand is not None else None,
         "saved_at": _iso(saved_at),
         "updated_at": row["updated_at"],
         "interest": latest_facets(settings, save["url_key"]).get("interest"),
         "highlights": [
-            {"variant": variant, **mark} for variant in ("orig", "tr") for mark in marks[variant]
+            {"variant": variant, **mark} for variant, kept in marks.items() for mark in kept
         ],
         "discussion": json.loads(row["discussion"]) if row["discussion"] else None,
     }

@@ -67,7 +67,9 @@ CREATE TABLE IF NOT EXISTS links (
 
 CREATE TABLE IF NOT EXISTS candidates (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    source       TEXT NOT NULL,                 -- "hackernews" | "miniflux" | "searxng"
+    source       TEXT NOT NULL,                 -- "hackernews" | "miniflux" | "searxng";
+                                                -- "" = brought back for the reader of a
+                                                -- saved story (saved.py), never ranked
     url          TEXT NOT NULL UNIQUE,
     title        TEXT,
     snippet      TEXT,
@@ -185,12 +187,13 @@ CREATE TABLE IF NOT EXISTS saves (
 );
 
 -- Highlighter marks in the reader, per story and per text they were made on
--- ('orig' or the translation 'tr'). Offsets count characters of the article
+-- ('orig', the translation 'tr', or 'de': the German version of a story in a
+-- third language, whose 'tr' is the English one). Offsets count characters of the article
 -- text; quote, prefix and suffix find a mark again when the text moved.
 CREATE TABLE IF NOT EXISTS highlights (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     candidate_id INTEGER NOT NULL,
-    variant      TEXT NOT NULL CHECK (variant IN ('orig', 'tr')),
+    variant      TEXT NOT NULL CHECK (variant IN ('orig', 'tr', 'de')),
     color        TEXT NOT NULL CHECK (color IN ('yellow', 'green', 'red')),
     start        INTEGER NOT NULL,
     end          INTEGER NOT NULL,
@@ -243,13 +246,17 @@ CREATE TABLE IF NOT EXISTS feeds (
 
 -- Reader text of each served item, prepared at cycle time for every item
 -- whether or not it is read (so it is no reading log), with a translation
--- into the other of German / English.
+-- into the other of German / English, or into both for a third language.
 CREATE TABLE IF NOT EXISTS articles (
     candidate_id INTEGER PRIMARY KEY,
-    lang     TEXT,                              -- "de" | "en" | NULL (other language)
+    lang     TEXT,                              -- py3langid's code: "de", "en", "nl", ...;
+                                                -- NULL = not told
     body     TEXT,                              -- safe reader HTML; NULL = no prose found
     title_tr TEXT,                              -- plain text
-    body_tr  TEXT                               -- safe reader HTML; NULL = not translated
+    body_tr  TEXT,                              -- safe reader HTML; NULL = not translated;
+                                                -- English unless lang is "en"
+    title_de TEXT,                              -- a third language's German version:
+    body_de  TEXT                               -- as title_tr / body_tr
 );
 
 -- Whether the reader can show a candidate (article text or a playable
@@ -259,18 +266,22 @@ CREATE TABLE IF NOT EXISTS page_checks (
     readable     INTEGER NOT NULL,
     published    TEXT,  -- the page's own date (YYYY-MM-DD), when it names one
     paywall      INTEGER NOT NULL DEFAULT 0,  -- the text is a paywall's teaser
+    blocked      INTEGER NOT NULL DEFAULT 0,  -- the site refused the reader (a bot wall)
     checked_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- Stories examined for the outlet they retell (pipeline/originals.py), each
 -- once: 'swapped' gave its slot to the report, 'dropped' repeated a served
 -- or kept page, 'kept' stayed (with the report linked when one was found).
+-- Method 'free': the report replaced a story the reader cannot show.
+-- Method 'copy' (pipeline/dedup.py): 'dropped' unexamined, as a copy of the
+-- served story at report_url.
 CREATE TABLE IF NOT EXISTS originals (
     candidate_id        INTEGER PRIMARY KEY,
     report_url          TEXT,
     report_candidate_id INTEGER,
     primary_url         TEXT,
-    method              TEXT,                 -- 'link' | 'search' | NULL
+    method              TEXT,                 -- 'link' | 'search' | 'free' | 'copy' | NULL
     outcome             TEXT NOT NULL,        -- 'kept' | 'swapped' | 'dropped'
     checked_at          TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -332,6 +343,9 @@ def init_db(settings: Settings | None = None) -> None:
             ("saves", "memory_id TEXT"),
             ("page_checks", "published TEXT"),
             ("page_checks", "paywall INTEGER NOT NULL DEFAULT 0"),
+            ("page_checks", "blocked INTEGER NOT NULL DEFAULT 0"),
+            ("articles", "title_de TEXT"),
+            ("articles", "body_de TEXT"),
         ):
             try:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
@@ -352,6 +366,18 @@ def init_db(settings: Settings | None = None) -> None:
             conn.executescript(SCHEMA)  # recreates feed_domains with the new CHECK
             conn.execute("INSERT INTO feed_domains SELECT * FROM feed_domains_old")
             conn.execute("DROP TABLE feed_domains_old")
+        # highlights gained the 'de' variant (the German version of a story in
+        # a third language): rebuilt the same way, every mark copied over.
+        ddl = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'highlights'"
+        ).fetchone()[0]
+        if "'de'" not in ddl:
+            conn.execute("ALTER TABLE highlights RENAME TO highlights_old")
+            # the index went along with the old table: it must be made anew
+            conn.execute("DROP INDEX highlights_candidate")
+            conn.executescript(SCHEMA)
+            conn.execute("INSERT INTO highlights SELECT * FROM highlights_old")
+            conn.execute("DROP TABLE highlights_old")
         # Backfill the Saved list from saves recorded before it
         # existed. Those could only happen through Linkwarden, so they are
         # marked as already there (linkwarden_id 0 = "in Linkwarden, id

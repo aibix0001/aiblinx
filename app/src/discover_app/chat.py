@@ -50,6 +50,7 @@ from .config import Settings
 from .db import connection
 from .highlights import Variant, load_marks
 from .html_text import card_summary, strip_html
+from .langs import third_language
 from .linkviews import BY_CHARS, queue_put
 from .pipeline.enrich import PAGE_HEADERS
 from .pipeline.originals import sources
@@ -216,14 +217,20 @@ async def article_body(
     settings: Settings, item: dict, lang: str | None, llm: LLMClient | None = None
 ) -> str | None:
     """The article as the reader shows it, as safe reader HTML: the prepared
-    text, or its translation when ``lang`` is the other language; else
-    fetched and extracted now, the way the reader does it, and not stored.
-    None when there is no article text."""
+    text, or its translation when ``lang`` is the other language; for a story
+    in a third language its German version when ``lang`` is "de", else its
+    English one; else fetched and extracted now, the way the reader does it,
+    and not stored. None when there is no article text."""
     with connection(settings) as conn:
         prepared = conn.execute(
-            "SELECT lang, body, body_tr FROM articles WHERE candidate_id = ?", (item["id"],)
+            "SELECT lang, body, body_tr, body_de FROM articles WHERE candidate_id = ?",
+            (item["id"],),
         ).fetchone()
     if prepared and prepared["body"]:
+        if third_language(prepared["lang"]):
+            if lang == "de" and prepared["body_de"]:
+                return prepared["body_de"]
+            return prepared["body_tr"] or prepared["body_de"] or prepared["body"]
         if lang and prepared["lang"] and lang != prepared["lang"] and prepared["body_tr"]:
             return prepared["body_tr"]
         return prepared["body"]
@@ -439,6 +446,11 @@ class Chat:
                     log.info("reader chat: an empty reply, asking again")
             if not calls or not self._tools() or last:
                 return
+            if said:
+                # Text a model writes in the same turn as its tool call ("I'll
+                # search for it.", Qwen4 in 3 of 18 answers): the answer that
+                # follows the search starts on its own.
+                yield {"type": "text", "text": "\n\n"}
             self.messages.append(
                 {
                     "role": "assistant",
@@ -603,7 +615,10 @@ def _link_id(settings: Settings, url: str) -> int | None:
 
 def _variant_lang(settings: Settings, candidate_id: int, variant: str) -> str | None:
     """The language of a text: the translation is the prepared article's
-    other language."""
+    other language, English for a story in a third language; "de" is that
+    story's German version."""
+    if variant == "de":
+        return "de"
     if variant != "tr":
         return None
     with connection(settings) as conn:
@@ -613,7 +628,7 @@ def _variant_lang(settings: Settings, candidate_id: int, variant: str) -> str | 
         ).fetchone()
     if not row or not row["lang"]:
         return None
-    return "en" if row["lang"] == "de" else "de"
+    return "de" if row["lang"] == "en" else "en"
 
 
 def dumped_turns(turns: list[ChatTurn], by_chars: int | None = None) -> list[dict]:
@@ -670,7 +685,7 @@ async def remember_discussion(settings: Settings, candidate_id: int, turns: list
                     "content": "\n".join(story_lines(item)) + "\n\n" + transcript(turns),
                 },
             ],
-            **_NO_THINKING,
+            extra_body=_NO_THINKING,
         )
     except Exception as exc:  # noqa: BLE001 - a lost summary must not fail anything else
         log.warning("memory: the discussion summary failed: %s", type(exc).__name__)
@@ -755,7 +770,8 @@ async def attach_pdf(
             )
     stale = False
     if variant is None:
-        variant = "tr" if marks["tr"] and not marks["orig"] else "orig"
+        # the text with marks, the original first
+        variant = next((v for v in ("orig", "tr", "de") if marks[v]), "orig")
     else:
         with connection(settings) as conn:
             stale = (

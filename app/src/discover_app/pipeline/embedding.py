@@ -155,6 +155,18 @@ def _url_words(url: str) -> list[str]:
     ]
 
 
+def shared_texts(rows: list[sqlite3.Row]) -> list[str]:
+    """The names, descriptions and texts that ``_SHARED_MIN`` or more links
+    share word for word (whitespace-normalised, sorted): a site's wall, not a
+    page's own text."""
+    counts: Counter[str] = Counter()
+    for row in rows:
+        for value in {_norm(row["name"]), _norm(row["description"]), _norm(row["text_content"])}:
+            if value:
+                counts[value] += 1
+    return sorted(value for value, n in counts.items() if n >= _SHARED_MIN)
+
+
 def link_texts(rows: list[sqlite3.Row]) -> tuple[dict[int, str | None], str]:
     """The text each link is embedded from, by link id, and a key that
     changes whenever the shared (site) texts change.
@@ -163,12 +175,7 @@ def link_texts(rows: list[sqlite3.Row]) -> tuple[dict[int, str | None], str]:
     short to be an article. Without article text, the title and description
     are joined by the URL path words. A link left with fewer than
     ``_MIN_WORDS`` words maps to ``None``: it gets no vector."""
-    counts: Counter[str] = Counter()
-    for row in rows:
-        for value in {_norm(row["name"]), _norm(row["description"]), _norm(row["text_content"])}:
-            if value:
-                counts[value] += 1
-    shared = sorted(value for value, n in counts.items() if n >= _SHARED_MIN)
+    shared = shared_texts(rows)
     shared_set = set(shared)
 
     def own(value: str | None) -> str:

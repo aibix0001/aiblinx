@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     llm_token: str = ""  # required for hosted NIM (nvapi-...); a local Ollama ignores it
     llm_chat_model: str = "meta/llama-3.3-70b-instruct"
     llm_embed_base_url: str = ""  # falls back to llm_base_url when empty
+    # Key for the embedding endpoint when it is not the chat endpoint's: the
+    # chat key then stays with the chat endpoint. Empty = llm_token.
+    llm_embed_token: str = ""
     llm_embed_model: str = "nvidia/nv-embedqa-e5-v5"
     embed_dim: int = 1024  # MUST equal the sqlite-vec column width; set before first ingest
     embed_max_chars: int = Field(default=4096, ge=1)  # hard cap per document before embedding
@@ -61,6 +64,11 @@ class Settings(BaseSettings):
     # None = derive: "passage" for NVIDIA's hosted API, nothing elsewhere (plain
     # OpenAI-style embedders reject the field). Set explicitly to override.
     llm_embed_input_type: str | None = None
+    # Put in front of a search query before it is embedded (finding a saved
+    # story), for models that want an instruction there: Qwen3-Embedding
+    # ("Instruct: ...\nQuery: "), E5 ("query: "). Stored pages get no prefix.
+    # A literal "\n" is read as a line break, so the value fits on one .env line.
+    llm_embed_query_prefix: str = ""
 
     # --- Linkwarden (optional: empty token = local saves only) ---
     linkwarden_base_url: str = "http://linkwarden:3000"
@@ -234,6 +242,7 @@ class Settings(BaseSettings):
         if self.llm_embed_input_type is None:
             endpoint = self.llm_embed_base_url or self.llm_base_url
             self.llm_embed_input_type = "passage" if "api.nvidia.com" in endpoint else ""
+        self.llm_embed_query_prefix = self.llm_embed_query_prefix.replace("\\n", "\n")
         return self
 
     @property

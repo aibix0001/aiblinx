@@ -32,7 +32,7 @@ from ..topics import selected_topics
 from ..urls import norm_url
 from .articles import _NO_THINKING
 from .broad import pick_broad_items
-from .dedup import duplicates, served_stories
+from .dedup import duplicates, record_copies, served_stories
 from .feedback import ignored_collections
 from .originals import REPLACED, apply_originals, record_originals
 from .profile import load_kept_pages
@@ -205,10 +205,33 @@ async def _llm_rerank(
     )
     messages = [{"role": "user", "content": prompt}]
     # Scoring needs no reasoning: with thinking on, a 50-story prompt ran past
-    # LLM_TIMEOUT_S on Qwen3.6. A provider that rejects the field gets the call
-    # again without it.
+    # LLM_TIMEOUT_S on Qwen3.6. The reply is held to one score per story:
+    # without the schema Qwen4 answered 5 of 36 prompts with broken JSON in a
+    # fenced block or with an empty array (measured 2026-12-10). The array
+    # sits in an object, because some engines reject a schema with an array at the
+    # root; the parser reads it out of either. A provider that rejects the
+    # fields gets the call again without them.
+    score = {
+        "type": "object",
+        "properties": {
+            "i": {"type": "integer"},
+            "score": {"type": "number"},
+            "why": {"type": "string", "maxLength": 160},
+        },
+        "required": ["i", "score", "why"],
+    }
+    scores = {"type": "array", "items": score, "minItems": len(items), "maxItems": len(items)}
+    schema = {"type": "object", "properties": {"scores": scores}, "required": ["scores"]}
     try:
-        raw = await llm.chat(messages, temperature=0.2, extra_body=_NO_THINKING)
+        raw = await llm.chat(
+            messages,
+            temperature=0.2,
+            extra_body=_NO_THINKING,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "scores", "schema": schema},
+            },
+        )
     except BadRequestError:
         raw = await llm.chat(messages, temperature=0.2)
     raw = raw.rsplit("</think>", 1)[-1]  # reasoning models may think aloud first
@@ -412,13 +435,12 @@ async def _select_curated(
     reasons = [reasons[i] for i in keep]
     # One story from several sites: serve it once, from the site the reader
     # can show. Asking which pairs are one story needs the chat model.
+    copies: list[tuple[dict, dict]] = []
+    earlier: list[dict] = []
     if settings.rerank_enabled and items:
         with connection(settings) as conn:
             earlier = served_stories(conn, settings.embed_dim)
-        fresh = [
-            {"title": item["title"], "snippet": item["snippet"], "vector": vec}
-            for item, vec in zip(items, vectors, strict=True)
-        ]
+        fresh = [{**item, "vector": vec} for item, vec in zip(items, vectors, strict=True)]
         drop = await duplicates(
             llm,
             fresh,
@@ -429,12 +451,17 @@ async def _select_curated(
             ),
         )
         if drop:
+            copies = [(items[i], story) for i, story in drop.items()]
             kept_idx = [i for i in range(len(items)) if i not in drop]
             items = [items[i] for i in kept_idx]
             vectors = [vectors[i] for i in kept_idx]
             relevance = [relevance[i] for i in kept_idx]
             reasons = [reasons[i] for i in kept_idx]
     order = mmr_select(relevance, vectors, curated_slots, settings.mmr_lambda)
+    if copies:
+        shown = {story["id"] for story in earlier} | {items[i]["id"] for i in order}
+        with connection(settings) as conn:
+            record_copies(conn, copies, shown)
     return items, relevance, reasons, vectors, order
 
 
@@ -488,20 +515,12 @@ async def build_feed(settings: Settings | None = None, llm: LLMClient | None = N
             earlier = served_stories(conn, settings.embed_dim) if broad else []
         # An Exploring pick that repeats a story served before or chosen for
         # "For you" is dropped; of two picks of one story the first stays.
+        copies: list[tuple[dict, dict]] = []
         if broad and settings.rerank_enabled:
-            curated_now = [
-                {"title": items[i]["title"], "snippet": items[i]["snippet"], "vector": vectors[i]}
-                for i in order
-            ]
-            fresh = [
-                {
-                    "title": pick["title"],
-                    "snippet": pick["snippet"],
-                    "vector": _blob_to_unit_vec(pick["embedding"]),
-                }
-                for pick in broad
-            ]
-            drop = await duplicates(llm, fresh, earlier + curated_now, lambda i: (-i,))
+            earlier += [{**items[i], "vector": vectors[i]} for i in order]
+            fresh = [{**pick, "vector": _blob_to_unit_vec(pick["embedding"])} for pick in broad]
+            drop = await duplicates(llm, fresh, earlier, lambda i: (-i,))
+            copies = [(broad[k], story) for k, story in drop.items()]
             broad = [pick for k, pick in enumerate(broad) if k not in drop]
         # Exploring picks are checked before they are served: a stale page is
         # dropped, and a failure charges its site for the next build.
@@ -518,6 +537,10 @@ async def build_feed(settings: Settings | None = None, llm: LLMClient | None = N
         if stale:
             log.info("exploring: dropped %d stale picks", len(stale))
             broad = [pick for pick in broad if pick not in stale]
+        if copies:
+            shown = {story["id"] for story in [*earlier, *broad]}
+            with connection(settings) as conn:
+                record_copies(conn, copies, shown)
         # A story that retells another outlet's report gives way to it, or is
         # dropped when that report was served or is kept (originals.py).
         outcomes = await apply_originals(settings, llm, [items[i] for i in order] + broad)

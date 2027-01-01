@@ -36,16 +36,19 @@ def render_setup(
     linkwarden: bool,
     miniflux: bool,
     chat_model: str,
+    default_model: str,
     embed_model: str,
     password_on: bool,
     atom_url: str,
     has_feed: bool,
     second: dict | None = None,
+    reader_chat: str | None = None,
 ) -> str:
     """counts: bookmarks, imports, saves, upvotes (what the profile has to go on).
     second: the second-opinion model's settings (url, model, token_set,
     article_chars, answer_chars), None when there is none; the token itself
-    never comes to the page."""
+    never comes to the page. reader_chat: the model picked for the reader
+    chat, empty for default_model, None when the chat is off."""
     topic_boxes = "\n".join(
         _TOPIC.format(
             name=html.escape(t["name"], quote=True),
@@ -126,8 +129,34 @@ def render_setup(
         .replace("__CONNECTIONS__", connections)
         .replace("__ATOM__", atom)
         .replace("__BUILD__", build)
+        .replace("__CHAT_MODEL__", _chat_model(reader_chat, default_model))
         .replace("__SECOND__", _second(second))
     )
+
+
+def _chat_model(picked: str | None, default: str) -> str:
+    if picked is None:
+        return ""
+    option = html.escape(picked, quote=True)
+    return _CHAT_MODEL.replace("__CM_DEFAULT__", html.escape(default)).replace(
+        "__CM_PICKED__", f'<option value="{option}" selected>{option}</option>' if picked else ""
+    )
+
+
+_CHAT_MODEL = """\
+<section>
+  <h2>Reader chat</h2>
+  <p>The model that answers you in the reader chat. Ranking and translation
+  stay on the default.</p>
+  <div class="row">
+    <select id="cm-model" aria-label="Reader chat model" style="flex: 1; min-width: 0;">
+      <option value="">Default (__CM_DEFAULT__)</option>__CM_PICKED__
+    </select>
+    <button class="btn" id="cm-save" onclick="saveChatModel()">Save</button>
+  </div>
+  <p class="hint" id="cm-status" role="status"></p>
+</section>
+"""
 
 
 def _second(second: dict | None) -> str:
@@ -325,6 +354,7 @@ __OPML_BUTTON__
   __ATOM__
 </section>
 
+__CHAT_MODEL__
 __SECOND__
 
 <section>
@@ -462,6 +492,30 @@ async function clearSecond() {
   if (!confirm('Turn the second opinion off and forget its token?')) return;
   const resp = await fetch('/setup/second-opinion', {method: 'DELETE'});
   if (resp.ok) location.reload(); else say('so-status', 'Could not turn it off.');
+}
+async function loadChatModels() {
+  const pick = document.getElementById('cm-model');
+  if (!pick) return;
+  try {
+    const resp = await fetch('/setup/chat-model/models');
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(detail(data, resp.status));
+    const known = [...pick.options].map(o => o.value);
+    pick.append(...data.models.filter(id => !known.includes(id)).map(id => new Option(id, id)));
+  } catch (e) { say('cm-status', 'Could not load models: ' + e.message); }
+}
+loadChatModels();
+async function saveChatModel() {
+  const btn = document.getElementById('cm-save');
+  const model = document.getElementById('cm-model').value;
+  btn.disabled = true; say('cm-status', model ? 'Trying ' + model + '…' : 'Saving…');
+  try {
+    const resp = await fetch('/setup/chat-model', {method: 'PUT',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({model})});
+    if (!resp.ok) throw new Error(detail(await resp.json().catch(() => ({})), resp.status));
+    say('cm-status', 'Saved. Your next chat message uses it.');
+  } catch (e) { say('cm-status', 'Not saved. ' + e.message); }
+  finally { btn.disabled = false; }
 }
 async function build() {
   const btn = document.getElementById('build');

@@ -1970,6 +1970,87 @@ async def test_fetch_meta_reads_head_and_tolerates_failures():
         assert await fetch_meta(client, "javascript:alert(1)") == (None, None)
 
 
+async def test_fetch_meta_reads_the_charset_the_page_declares():
+    """itmedia.co.jp: Shift_JIS, named only in a <meta> tag."""
+    text = "7割程度がRyzen"
+    pages = {
+        "/sjis": f'<head><meta http-equiv="content-type" content="text/html;charset=shift_jis">'
+        f'<meta property="og:description" content="{text}"></head>'.encode("shift_jis"),
+        # says Latin-1 and is UTF-8, as before
+        "/wrong": f'<head><meta charset="iso-8859-1">'
+        f'<meta property="og:description" content="{text}"></head>'.encode(),
+        "/unknown": b'<head><meta charset="x-nope">'
+        b'<meta property="og:description" content="caf\xe9"></head>',
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers = {"content-type": "text/html"}
+        return httpx.Response(200, headers=headers, content=pages[request.url.path])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert (await fetch_meta(client, "https://ex.com/sjis"))[1] == text
+        assert (await fetch_meta(client, "https://ex.com/wrong"))[1] == text
+        assert (await fetch_meta(client, "https://ex.com/unknown"))[1] == "caf\ufffd"
+
+
+_JA_HTML = (
+    '<html><head><meta charset="utf-8"><title>アキバCPU勢力図</title></head><body><article>'
+    + "".join(
+        f"<p>{n}軒目の店でCPUの売れ行きを尋ねると、おおむね7割がRyzenだったという。"
+        "年末に向けて限定セットも登場した、と店員は話している。</p>"
+        for n in range(1, 11)
+    )
+    + "</article>{dialog}</body></html>"
+)
+
+
+def test_reader_leaves_a_consent_dialog_out_of_the_text():
+    from discover_app.pipeline.articles import body_lang
+    from discover_app.reader import extract_article
+
+    def paragraphs(text: str) -> str:
+        return "".join(f"<p>{text} This is point {n}.</p>" for n in range(40))
+
+    legal = paragraphs("Vendors want your permission to use your data for ads. You can choose.")
+    dialog = f'<div class="root"><div role="dialog" style="display:none">{legal}</div></div>'
+    body = extract_article(_JA_HTML.replace("{dialog}", dialog), "https://ex.jp/a")
+    assert "10軒目の店" in body and "Vendors" not in body
+    assert body_lang(body) == "ja"
+    # an article shown in a dialog is still the article
+    text = paragraphs("The new chip is faster than the last one, the maker said.")
+    shown = f'<html><body><div role="dialog"><article>{text}</article></div></body></html>'
+    assert "The new chip" in extract_article(shown, "https://ex.com/a")
+
+
+def test_reader_keeps_an_article_the_extractor_misses_without_the_dialog(monkeypatch):
+    """tbsnews.net: with its consent dialogs taken out of the page, the
+    extractor found no article at all."""
+    from discover_app import reader
+
+    legal = "".join(
+        f"<p>Purpose {n}</p><p>Vendors want your permission to use your personal data for "
+        f"advertising and for the measurement of content, point {n}.</p>"
+        for n in range(20)
+    )
+    story = "".join(
+        f"<p>The maker said on day {n} that the new chip is faster than the last one.</p>"
+        for n in range(12)
+    )
+    page = (
+        f"<html><body><article>{story}<p>Reuters</p></article>"
+        f'<div role="dialog">{legal}<p>Reuters</p></div></body></html>'
+    )
+    tree = reader.trafilatura.load_html(page)
+    main = reader.etree.fromstring(f"<main>{story}<p>Reuters</p><p>By us</p>{legal}</main>")
+    monkeypatch.setattr(reader, "_main_text", lambda tree, url: None)
+    kept = ["".join(el.itertext()) for el in reader._without_dialogs(tree, main, "https://ex.com")]
+    assert len(kept) == 14 and kept[-2:] == ["Reuters", "By us"]
+    # nothing but the dialog: no article
+    main = reader.etree.fromstring(f"<main>{legal}</main>")
+    tree = reader.trafilatura.load_html(page)
+    assert reader._without_dialogs(tree, main, "https://ex.com") is None
+
+
 async def test_enrich_feed_marks_items_and_keeps_source_image(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     init_db(settings)
@@ -2049,6 +2130,87 @@ _ARTICLE = (
     '<img src="https://tracker.ex/pixel.gif"><script>alert(2)</script>'
     "<ul><li>one</li><li>two</li></ul></article><footer>Footer</footer></body></html>"
 )
+
+
+def _post_page(body: str, title: str, post: str) -> str:
+    return (
+        f'<html><head><meta property="og:title" content="{title}">'
+        f'<meta property="og:description" content="{post}"></head>'
+        f"<body><main>{body}</main></body></html>"
+    )
+
+
+_BEFORE = "The new model runs in our app now. It needs 8 GB of memory. " * 5
+_LINKED = "NOTICE: the release tool removed 55 files on its own. Please wait for the update."
+_AFTER = "The app should be stable again. Thank you all for the patience. " * 5
+
+
+def test_a_linked_post_comes_before_the_thread_around_it():
+    from discover_app.reader import extract_blocks
+
+    url = "https://social.example/ann/status/2"
+    body = (
+        f"<p>{_BEFORE}</p><p>84</p><p>1,199</p><p>{_LINKED}</p><p>And thanks!</p>"
+        f"<p>55</p><p>Dec 19, 2026 · 4:01 PM UTC</p><p>2,485</p><p>{_AFTER}</p><p>9,605</p>"
+    )
+    page = _post_page(body, "Ann (@ann)", f"{_LINKED}\n\nAnd thanks!")
+    assert extract_blocks(page, url) == [
+        f"<p>{_LINKED}</p>",
+        "<p>And thanks!</p>",
+        "<h2>Thread</h2>",
+        f"<p>{_BEFORE.strip()}</p>",
+        f"<p>{_AFTER.strip()}</p>",
+    ]
+    # an article keeps its order, also when its description stands in its text
+    article = extract_blocks(_post_page(body, "What Ann (@ann) said about it", _LINKED), url)
+    assert article[0] == f"<p>{_BEFORE.strip()}</p>"
+    # and so does a page that does not hold the post
+    other = extract_blocks(_post_page(body, "Ann (@ann)", "A post that is not here."), url)
+    assert other == article
+
+
+def test_a_linked_post_is_found_in_a_list_and_by_its_first_words():
+    from lxml import etree
+
+    from discover_app.reader import _post_first
+
+    main = etree.fromstring(
+        f"<main><p>{_BEFORE}</p><head>Conversation</head><list><item>{_LINKED} More of it.</item>"
+        f"<item>{_AFTER}</item></list><p>@bob@social.example</p></main>"
+    )
+    _post_first(main, _LINKED[:70] + "…")
+    assert [el.tag for el in main] == ["p", "head", "p", "list"]
+    assert main[0].text == f"{_LINKED} More of it."
+    assert [item.text for item in main[3]] == [_AFTER]
+
+
+def test_extract_article_reads_past_a_list_of_other_stories():
+    """A page whose <main> holds the article and then a section of teasers,
+    each one a link: trafilatura returns the teasers. The article is read
+    from the page without its blocks of links."""
+    import trafilatura
+
+    from discover_app.reader import _drop_link_blocks, _main_text, extract_blocks
+
+    page = (pathlib.Path(__file__).parent / "fixtures" / "related_after_article.html").read_text()
+    url = "https://ex.com/a"
+    assert _main_text(trafilatura.load_html(page), url) is None  # the library alone
+    blocks = extract_blocks(page, url)
+    assert blocks is not None and len(blocks) >= 14
+    assert not any("href" in block for block in blocks)
+
+    # a paragraph with links in it is no block of links; a menu is
+    tree = trafilatura.load_html(
+        "<html><body><div id='text'><p>"
+        + "A sentence of the article that runs on for a while. " * 4
+        + "<a href='/1'>one</a> <a href='/2'>two</a> <a href='/3'>three</a></p></div>"
+        "<ul id='menu'>"
+        + "".join(f"<li><a href='/{n}'>A section of the site, no. {n}</a></li>" for n in range(4))
+        + "</ul></body></html>"
+    )
+    assert _drop_link_blocks(tree)
+    assert tree.xpath("//div[@id='text']") and not tree.xpath("//ul")
+    assert not _drop_link_blocks(tree)
 
 
 def test_extract_article_is_escaped_and_image_free():
@@ -4017,6 +4179,21 @@ class _Translator:
         return "<think>[not this]</think>" + _json.dumps(out)
 
 
+class _Seen:
+    """Fake chat model that records the texts it was sent."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    async def chat(self, messages, **kwargs) -> str:
+        import json as _json
+
+        prompt = messages[0]["content"]
+        texts = _json.loads(prompt[prompt.index("\n[") + 1 :])
+        self.texts += texts
+        return _json.dumps([f"DE {t}" for t in texts])
+
+
 async def test_translate_article_keeps_structure_and_escapes():
     from discover_app.pipeline.articles import translate_article
 
@@ -4072,12 +4249,29 @@ async def test_translate_article_turns_thinking_off_and_falls_back():
     title, _, calls = await translate_article(llm, "T", ["<p>a</p>"], "en", "de")
     assert title.startswith("DE T") and calls == 1
     # title + one paragraph: exactly two strings
-    schema = {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}
+    texts = {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}
+    # an object at the root: some engines answer 400 to a list there
+    schema = {"type": "object", "properties": {"chunks": texts}, "required": ["chunks"]}
     first, second = llm.extra
     assert first[0] == {"chat_template_kwargs": {"enable_thinking": False}}
     assert first[1]["type"] == "json_schema" and first[1]["json_schema"]["schema"] == schema
-    assert first[2] == 4096
+    assert 512 < first[2] < 4096  # capped by the chunk's size
     assert second == (None, None, None)  # the fallback drops all three
+
+
+async def test_translate_article_reads_the_reply_in_an_object():
+    """The schema puts the array into an object; the texts may hold brackets."""
+    from discover_app.pipeline.articles import translate_article
+
+    class _Object(_Translator):
+        async def chat(self, messages, **kwargs):
+            return '{"chunks": ' + await super().chat(messages, **kwargs) + "}"
+
+    title, body, calls = await translate_article(
+        _Object(), "T", ["<p>a [1] and {b}</p>", "<p>c]</p>"], "en", "de"
+    )
+    assert title.startswith("DE T") and calls == 1
+    assert "DE a [1] and {b}" in body and "DE c]" in body
 
 
 async def test_translate_article_sends_typographic_quotes_as_entities():
@@ -4100,6 +4294,22 @@ async def test_translate_article_sends_typographic_quotes_as_entities():
     assert "\u201d" not in sent and "\u201c" not in sent and "\u201e" not in sent
     assert "&ldquo;Authored by Claude Code.&rdquo;" in sent and "&bdquo;Test&ldquo;" in sent
     assert "“Authored by Claude Code.”" in body and title.startswith("DE Ein „Test“")
+    # and the model is told to answer in entities, with the marks of the target language
+    assert "Write every quotation mark as an entity" in sent
+    assert "&bdquo; to open and &ldquo; to close" in sent
+
+
+async def test_translate_article_puts_the_german_closing_mark():
+    """The model often closes a German „ with the English ”."""
+    from discover_app.pipeline.articles import translate_article
+
+    class _Mixed(_Translator):
+        async def chat(self, messages, **kwargs):
+            await super().chat(messages, **kwargs)
+            return '["T", "Das &bdquo;britische&rdquo; Schiff und die &bdquo;Freiheit&rdquo;."]'
+
+    _, body, _ = await translate_article(_Mixed(), "T", ["<p>The “British” ship.</p>"], "en", "de")
+    assert body == "<p>Das „britische“ Schiff und die „Freiheit“.</p>"
 
 
 async def test_translate_article_rejects_a_short_reply():
@@ -4123,6 +4333,76 @@ async def test_translate_article_retries_a_cut_off_reply():
     llm = _CutOnce()
     title, _, calls = await translate_article(llm, "T", ["<p>a</p>"], "en", "de")
     assert title.startswith("DE T") and calls == 2
+
+
+_QUOTE = "The officer said the &ldquo;British&rdquo; sloop was a lesson for all of them that day."
+
+
+async def test_translate_article_asks_again_when_a_text_came_back_empty():
+    """A reply with the right number of strings can still hold no text: a
+    string closed early, the rest filled with commas. That counts as a failed
+    reply, not as a translation."""
+    import json as _json
+
+    from discover_app.pipeline.articles import translate_article
+
+    class _FillsOnce(_Translator):
+        async def chat(self, messages, **kwargs):
+            reply = await super().chat(messages, **kwargs)
+            if self.calls > 1:
+                return reply
+            texts = _json.loads(reply.rsplit("</think>", 1)[-1])
+            return _json.dumps([texts[0], "Der Offizier sagte, die „britische", ",   "])
+
+    llm = _FillsOnce()
+    blocks = [f"<p>{_QUOTE}</p>", f"<p>{_QUOTE} And more.</p>"]
+    _, body, calls = await translate_article(llm, "T", blocks, "en", "de")
+    assert calls == 2
+    assert body.count("DE The officer said") == 2 and "<p>,   </p>" not in body
+
+
+async def test_translate_article_fails_when_a_text_stays_lost():
+    from discover_app.pipeline.articles import translate_article
+
+    class _Cuts(_Translator):
+        async def chat(self, messages, **kwargs):
+            await super().chat(messages, **kwargs)
+            return '["DE T", "sagt er."]'
+
+    llm = _Cuts()
+    with pytest.raises(ValueError, match="text 2 of 2"):
+        await translate_article(llm, "T", [f"<p>{_QUOTE}</p>"], "en", "de")
+    assert llm.calls == 2
+
+
+async def test_translate_article_lets_a_short_text_be_short():
+    """The check starts at 40 characters: a short heading may shrink."""
+    from discover_app.pipeline.articles import translate_article
+
+    class _Short(_Translator):
+        async def chat(self, messages, **kwargs):
+            await super().chat(messages, **kwargs)
+            return '["T", "Ja."]'
+
+    _, body, calls = await translate_article(
+        _Short(), "T", ["<h2>Yes, indeed it is so.</h2>"], "en", "de"
+    )
+    assert calls == 1 and body == "<h2>Ja.</h2>"
+
+
+async def test_translate_article_does_not_send_a_text_without_a_letter():
+    """A lone sign or number stays as it is and is not in the request."""
+    from discover_app.pipeline.articles import translate_article
+
+    llm = _Seen()
+    blocks = ["<p>&gt;</p>", "<p>One line.</p>", "<p>&gt;</p>", "<p>2026</p>"]
+    _, body, calls = await translate_article(llm, "T", blocks, "en", "de")
+    assert llm.texts == ["T", "One line."] and calls == 1
+    assert body.split("\n") == ["<p>&gt;</p>", "<p>DE One line.</p>", "<p>&gt;</p>", "<p>2026</p>"]
+
+    llm = _Seen()
+    title, body, calls = await translate_article(llm, "42", ["<p>&gt;</p>"], "en", "de")
+    assert (title, body, calls, llm.texts) == ("42", "<p>&gt;</p>", 0, [])
 
 
 def _served(settings, cid=1, url="https://ex.com/a"):
@@ -4158,7 +4438,7 @@ async def test_prepare_articles_translates_each_served_item_once(tmp_path, monke
     with caplog.at_level(logging.INFO, logger="discover_app.pipeline.articles"):
         assert await articles.prepare_articles(settings, llm) == 1
     line = next(r.getMessage() for r in caplog.records if "item 1 " in r.getMessage())
-    assert "lang=en" in line and "calls=1" in line and "translated=True" in line
+    assert "lang=en" in line and "calls=1" in line and "translated=de" in line
     assert "total=" in line and "ex.com" not in line  # never the URL
     assert "1 translated" in caplog.records[-1].getMessage()
     with connection(settings) as conn:
@@ -4220,6 +4500,210 @@ def test_reader_serves_the_prepared_article_with_a_language_toggle(tmp_path, mon
     page = client.get("/read/1").text
     assert "<h1>An article</h1>" in page and "<p>English text.</p>" in page
     assert "switchLang(this)" not in page
+
+
+# --- a third language: read in English and German only ---
+
+_NL_TEXT = (
+    "De regering heeft maandag over de begroting gesproken. Het is niet de eerste keer, "
+    "en ook de oppositie zal zich met de vraag bezighouden, zo meldt de krant."
+)
+_NL_ARTICLE = (
+    "<html><body><article><h1>Een artikel</h1>"
+    + "".join(f"<p>{_NL_TEXT} Alinea {i}.</p>" for i in range(4))
+    + "</article></body></html>"
+)
+
+
+def test_detect_lang_names_a_third_language():
+    """Dutch shares enough frequent words with English that counting them took
+    a Dutch story for English."""
+    from discover_app.pipeline.articles import detect_lang
+
+    assert detect_lang(_NL_TEXT) == "nl"
+    assert detect_lang("Kort en klein.") is None  # too few words to tell
+
+
+def test_stored_translations_put_each_version_in_its_column():
+    from discover_app.pipeline.articles import stored_translations
+
+    en, de = ("T en", "B en"), ("T de", "B de")
+    assert stored_translations("en", {"de": de}) == ("T de", "B de", None, None)
+    assert stored_translations("de", {"en": en}) == ("T en", "B en", None, None)
+    assert stored_translations("nl", {"en": en, "de": de}) == ("T en", "B en", "T de", "B de")
+    assert stored_translations("nl", {"de": de}) == (None, None, "T de", "B de")
+
+
+class _Into:
+    """Fake chat model: each string comes back marked with the language asked
+    for; ``fail``: a language whose call raises."""
+
+    def __init__(self, fail: str | None = None) -> None:
+        self.fail = fail
+        self.prompts: list[str] = []
+
+    async def chat(self, messages, **kwargs) -> str:
+        prompt = messages[0]["content"]
+        self.prompts.append(prompt)
+        target = re.search(r" into (\w+)\. ", prompt)[1]
+        if target == self.fail:
+            raise RuntimeError("engine down")
+        texts = json.loads(prompt[prompt.index("\n[") + 1 :])
+        return json.dumps([f"{target}: {t}" for t in texts])
+
+
+async def test_prepare_articles_translates_a_third_language_twice(tmp_path, monkeypatch, caplog):
+    from discover_app.pipeline import articles
+
+    settings = _settings(tmp_path)
+    init_db(settings)
+    _served(settings)
+
+    async def fake_fetch(url, timeout_s, proxy=None):
+        return _NL_ARTICLE.encode()
+
+    monkeypatch.setattr("discover_app.article.load_html", fake_fetch)
+    llm = _Into()
+    with caplog.at_level(logging.INFO, logger="discover_app.pipeline.articles"):
+        assert await articles.prepare_articles(settings, llm) == 1
+    # both from the original, which the prompt names
+    assert sorted(re.search(r"from (\w+) into (\w+)\. ", p).groups() for p in llm.prompts) == [
+        ("Dutch", "English"),
+        ("Dutch", "German"),
+    ]
+    line = next(r.getMessage() for r in caplog.records if "item 1 " in r.getMessage())
+    assert "lang=nl" in line and "calls=2" in line and "translated=en,de" in line
+    with connection(settings) as conn:
+        row = conn.execute("SELECT * FROM articles WHERE candidate_id = 1").fetchone()
+    assert row["lang"] == "nl" and "Alinea 3." in row["body"]
+    assert row["title_tr"] == "English: An article" and "<p>English: " in row["body_tr"]
+    assert row["title_de"] == "German: An article" and "<p>German: " in row["body_de"]
+
+
+async def test_a_failed_version_of_a_third_language_leaves_the_other(tmp_path, monkeypatch):
+    from discover_app.pipeline import articles
+
+    settings = _settings(tmp_path)
+    init_db(settings)
+    _served(settings)
+
+    async def fake_fetch(url, timeout_s, proxy=None):
+        return _NL_ARTICLE.encode()
+
+    monkeypatch.setattr("discover_app.article.load_html", fake_fetch)
+    await articles.prepare_articles(settings, _Into(fail="German"))
+    with connection(settings) as conn:
+        row = conn.execute("SELECT * FROM articles WHERE candidate_id = 1").fetchone()
+    assert row["lang"] == "nl" and row["body_tr"] and row["body_de"] is None
+
+
+def _third_language_article(settings, body_de="'<p>Deutscher Text.</p>'"):
+    with connection(settings) as conn:
+        conn.execute(
+            "INSERT INTO articles(candidate_id, lang, body, title_tr, body_tr, title_de, body_de) "
+            "VALUES(1, 'nl', '<p>Nederlandse tekst.</p>', 'An article', '<p>English text.</p>', "
+            f"'Ein Artikel', {body_de})"
+        )
+
+
+def test_reader_opens_a_third_language_in_english_and_marks_it(tmp_path, monkeypatch):
+    settings, client = _reader_app(tmp_path, monkeypatch)
+    with connection(settings) as conn:
+        conn.execute("UPDATE candidates SET title = 'Een artikel' WHERE id = 1")
+    _third_language_article(settings)
+    page = client.get("/read/1").text
+    assert "Nederlandse tekst" not in page and "Een artikel" not in page  # translations only
+    assert '<h1 lang="en" data-lang="en">An article</h1>' in page
+    assert '<h1 lang="de" data-lang="de" hidden>Ein Artikel</h1>' in page
+    assert (
+        '<div class="article" lang="en" data-lang="en" data-variant="tr">\n<p>English text.</p>'
+        in page
+    )
+    assert '<div class="article" lang="de" data-lang="de" data-variant="de" hidden>' in page
+    assert 'aria-label="Read in German">DE</button>' in page
+    assert (
+        '<span class="chip lang" data-lang="en" title="Translated from Dutch">NL → EN</span>'
+        in page
+    )
+    assert (
+        '<span class="chip lang" data-lang="de" hidden title="Translated from Dutch">NL → DE</span>'
+        in page
+    )
+    assert "<title>An article · aiblinx</title>" in page
+    assert ".meta .chip.lang" in page and "--tr-chip: #CFFAFE" in page
+
+    with connection(settings) as conn:
+        conn.execute("UPDATE articles SET body_de = NULL")
+    page = client.get("/read/1").text
+    assert "switchLang(this)" not in page and "<p>English text.</p>" in page
+    assert '<span class="chip lang" title="Translated from Dutch">NL → EN</span>' in page
+
+
+def test_feed_card_of_a_third_language_shows_the_english_title():
+    from discover_app.ui import _card
+
+    item = {
+        "candidate_id": 1,
+        "url": "https://vrt.be/a",
+        "title": "Een artikel",
+        "snippet": "Een samenvatting die niemand hier kan lezen.",
+        "lang": "nl",
+        "title_tr": "An article",
+    }
+    card = _card(item, new_tab=False)
+    assert ">An article</a>" in card and "Een" not in card
+    assert '<span class="chip lang" title="Translated from Dutch">NL → EN</span>' in card
+    assert "chip lang" not in _card({**item, "lang": "en"}, new_tab=False)
+    assert "chip lang" not in _card({**item, "title_tr": None}, new_tab=False)
+
+
+async def test_chat_reads_the_version_on_screen_of_a_third_language(tmp_path):
+    from discover_app.chat import article_body
+
+    settings = _settings(tmp_path)
+    init_db(settings)
+    with connection(settings) as conn:
+        _add_candidate(conn, 1, "https://ex.com/a", "Een artikel", [1.0, 0, 0, 0])
+    _third_language_article(settings)
+    item = {"id": 1, "url": "https://ex.com/a", "title": "Een artikel"}
+    assert await article_body(settings, item, None) == "<p>English text.</p>"
+    assert await article_body(settings, item, "en") == "<p>English text.</p>"
+    assert await article_body(settings, item, "de") == "<p>Deutscher Text.</p>"
+
+
+def test_highlights_table_gains_the_german_text_and_keeps_its_marks(tmp_path):
+    settings = _settings(tmp_path)
+    init_db(settings)
+    with connection(settings) as conn:  # the table as it was before
+        conn.execute("DROP TABLE highlights")
+        conn.execute(
+            "CREATE TABLE highlights (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "candidate_id INTEGER NOT NULL, "
+            "variant TEXT NOT NULL CHECK (variant IN ('orig', 'tr')), "
+            "color TEXT NOT NULL CHECK (color IN ('yellow', 'green', 'red')), "
+            "start INTEGER NOT NULL, end INTEGER NOT NULL, quote TEXT NOT NULL, "
+            "prefix TEXT NOT NULL DEFAULT '', suffix TEXT NOT NULL DEFAULT '', "
+            "created_at TEXT NOT NULL DEFAULT (datetime('now')))"
+        )
+        conn.execute("CREATE INDEX highlights_candidate ON highlights(candidate_id, variant)")
+        conn.execute(
+            "INSERT INTO highlights(candidate_id, variant, color, start, end, quote) "
+            "VALUES(7, 'tr', 'green', 0, 4, 'Kept')"
+        )
+    init_db(settings)
+    with connection(settings) as conn:
+        assert [tuple(r) for r in conn.execute("SELECT id, variant, quote FROM highlights")] == [
+            (1, "tr", "Kept")
+        ]
+        conn.execute(
+            "INSERT INTO highlights(candidate_id, variant, color, start, end, quote) "
+            "VALUES(7, 'de', 'red', 0, 4, 'Neu')"
+        )
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'highlights_candidate' "
+            "AND tbl_name = 'highlights'"
+        ).fetchone()
+    init_db(settings)  # once only
 
 
 def test_feed_page_stays_fresh_on_the_home_screen(tmp_path, monkeypatch):
@@ -4462,6 +4946,24 @@ def test_reader_chat_off(tmp_path, monkeypatch):
     _, client = _chat_app(tmp_path, monkeypatch, _ChatLLM([]), reader_chat=False)
     resp = client.post("/read/1/chat", json={"messages": [{"role": "user", "content": "?"}]})
     assert resp.status_code == 404
+
+
+def test_reader_chat_text_before_a_search_stands_apart_from_the_answer(tmp_path, monkeypatch):
+    # some models announce the search in the same turn as the tool call
+    llm = _ChatLLM(
+        [
+            [("text", "I'll search for it."), _tool_call("artemis crew")],
+            [("text", "Four astronauts.")],
+        ]
+    )
+    _, client = _chat_app(tmp_path, monkeypatch, llm, _ChatSearch())
+    events = _events(
+        client.post("/read/1/chat", json={"messages": [{"role": "user", "content": "Who flies?"}]})
+    )
+    text = "".join(e["text"] for e in events if e["type"] == "text")
+    assert text == "I'll search for it.\n\nFour astronauts."
+    # a round without text adds nothing
+    assert [e["type"] for e in events] == ["text", "text", "search", "text", "done"]
 
 
 def test_reader_chat_caps_the_search_rounds(tmp_path, monkeypatch):
@@ -4741,13 +5243,13 @@ def test_highlights_are_kept_per_text(tmp_path, monkeypatch):
     client.put("/read/1/highlights", json={"variant": "tr", "marks": [other]})
     page = client.get("/read/1").text
     data = page.split('<script type="application/json" id="hl-data">')[1].split("</script>")[0]
-    assert json.loads(data) == {"orig": [_MARK], "tr": [other]}
+    assert json.loads(data) == {"orig": [_MARK], "tr": [other], "de": []}
     assert 'id="hlbar"' in page and "function hlPress(" in page
     # the whole set of one text is replaced, the other text keeps its marks
     client.put("/read/1/highlights", json={"variant": "orig", "marks": []})
     from discover_app.highlights import load_marks
 
-    assert load_marks(settings, 1) == {"orig": [], "tr": [other]}
+    assert load_marks(settings, 1) == {"orig": [], "tr": [other], "de": []}
     bad = {**_MARK, "end": 4}
     assert client.put("/read/1/highlights", json={"marks": [bad]}).status_code == 422
     assert (
@@ -4855,7 +5357,7 @@ def test_prune_drops_the_highlights_with_the_story(tmp_path):
         conn.execute("UPDATE candidates SET fetched_at = '2020-01-01 00:00:00'")
     store_marks(settings, 1, "orig", [Mark(**_MARK)], "https://ex.com/a")
     prune_candidates(settings)
-    assert load_marks(settings, 1) == {"orig": [], "tr": []}
+    assert load_marks(settings, 1) == {"orig": [], "tr": [], "de": []}
 
 
 def test_reader_page_highlighter_and_update_button():
@@ -5179,7 +5681,7 @@ async def test_saved_discussion_is_summarized_into_the_memory_once(tmp_path, mon
     turns.append(ChatTurn(role="assistant", content="Looks right.", by="other-model"))
     await remember_discussion(settings, 1, turns)
     # the local model, without reasoning, sees the story and the discussion
-    assert llm.calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert llm.calls[0]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
     asked = llm.calls[0]["messages"][1]["content"]
     assert "Title: An article" in asked and "Reader: Was heißt das" in asked
     assert "Second opinion (other-model): Looks right." in asked
@@ -5474,6 +5976,36 @@ async def test_story_nearer_a_downvote_than_any_kept_page_is_dropped(tmp_path):
     assert ids == [1]
 
 
+async def test_rerank_reply_is_held_to_one_score_per_story(tmp_path):
+    settings = _settings(tmp_path)
+    init_db(settings)
+    with connection(settings) as conn:
+        _add_centroid(conn, [1.0, 0, 0, 0])
+        for i in range(3):
+            _add_candidate(conn, i + 1, f"https://hn.example/{i}", f"story {i}", [1.0, i / 9, 0, 0])
+    sent: list[dict] = []
+
+    class _Schema(_RecordingRerankLLM):
+        async def chat(self, messages, temperature: float = 0.0, **kwargs) -> str:
+            sent.append(kwargs)
+            return await super().chat(messages, temperature)
+
+    scores = ",".join(f'{{"i": {i}, "score": 0.9, "why": "fits [{i}]"}}' for i in range(3))
+    assert await build_feed(settings, _Schema([f'{{"scores": [{scores}]}}'])) == 3
+    with connection(settings) as conn:
+        reasons = {r[0] for r in conn.execute("SELECT reason FROM feed_items")}
+    assert reasons == {"fits [0]", "fits [1]", "fits [2]"}  # read out of the object
+    # an object at the root (some engines answer 400 to a list there) that holds an
+    # array of exactly as many scores as stories: a model cannot answer with
+    # an empty array, a fenced block or fewer scores
+    root = sent[0]["response_format"]["json_schema"]["schema"]
+    assert (root["type"], root["required"]) == ("object", ["scores"])
+    schema = root["properties"]["scores"]
+    assert (schema["type"], schema["minItems"], schema["maxItems"]) == ("array", 3, 3)
+    assert schema["items"]["required"] == ["i", "score", "why"]
+    assert sent[0]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
 async def test_rerank_turns_thinking_off_and_retries_without_it(tmp_path):
     from openai import BadRequestError
 
@@ -5487,10 +6019,12 @@ async def test_rerank_turns_thinking_off_and_retries_without_it(tmp_path):
         async def chat(self, messages, temperature: float = 0.0, **kwargs) -> str:
             if "extra_body" in kwargs:
                 assert kwargs["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+                assert "response_format" in kwargs
                 request = httpx.Request("POST", "http://llm/v1/chat/completions")
                 raise BadRequestError(
                     "unknown field", response=httpx.Response(400, request=request), body=None
                 )
+            assert "response_format" not in kwargs
             return await super().chat(messages, temperature)
 
     llm = _Strict(['<think>hm</think>[{"i": 0, "score": 0.9, "why": "fits"}]'])
@@ -5930,7 +6464,7 @@ class _JudgeLLM:
         self.prompts.append(prompt)
         if self.fail:
             raise RuntimeError("endpoint down")
-        if "Is the text that story?" in prompt:
+        if "Can the text be read in place of the page?" in prompt:
             return json.dumps({"article": "cookies" not in prompt})
         labels = re.findall(r"^(\d+)\. (.+)$", prompt, re.M)
         choice = next((int(n) for n, label in labels if label == "Accept all"), None)
@@ -6235,12 +6769,12 @@ class _SameStoryLLM:
         prompt = messages[0]["content"]
         if prompt.startswith("You are curating"):
             return self.rerank
-        pairs = re.findall(r"^\d+\. A: (.*)\n   B: (.*)$", prompt, re.M)
+        pairs = re.findall(r"^(\d+)\. A: (.*)\n   B: (.*)$", prompt, re.M)
         return json.dumps(
-            [
-                {"a": a, "b": b, "same": any(w in a and w in b for w in self.stories)}
-                for a, b in pairs
-            ]
+            {
+                n: {"a": a, "b": b, "same": any(w in a and w in b for w in self.stories)}
+                for n, a, b in pairs
+            }
         )
 
     async def aclose(self) -> None:
@@ -6276,9 +6810,10 @@ async def test_duplicates_keep_the_readable_copy_and_drop_repeats():
     readable = {0: False, 1: True, 2: True, 3: True}
     rank = {0: 0.9, 1: 0.8, 2: 0.7, 3: 0.6}
     drop = await duplicates(llm, fresh, earlier, lambda i: (readable[i], rank[i]))
-    assert drop == {0, 2}
+    # each names the story it copies
+    assert drop == {0: fresh[1], 2: earlier[0]}
     # both readable: the higher-ranked copy stays
-    assert await duplicates(llm, fresh[:2], [], lambda i: (True, rank[i])) == {1}
+    assert set(await duplicates(llm, fresh[:2], [], lambda i: (True, rank[i]))) == {1}
 
 
 async def test_duplicates_follow_copies_of_copies():
@@ -6289,14 +6824,26 @@ async def test_duplicates_follow_copies_of_copies():
     # apart to be compared, yet A repeats it through B
     fresh = [_story("plague A", [1, 0, 0]), _story("plague B", [0.8, 0.6, 0])]
     earlier = [_story("plague earlier", [0.28, 0.96, 0])]
-    assert await duplicates(llm, fresh, earlier, lambda i: (-i,)) == {0, 1}
+    assert set(await duplicates(llm, fresh, earlier, lambda i: (-i,))) == {0, 1}
+
+
+async def test_verdicts_go_to_their_pair_by_number():
+    from discover_app.pipeline.dedup import same_story
+
+    pairs = [(_story(t, [1, 0]), _story(t, [1, 0])) for t in ("a", "b", "c")]
+    verdict = '{"a": "", "b": "", "same": %s}'
+    yes, no = verdict % "true", verdict % "false"
+    llm = _FakeRerankLLM(f'{{"2": {yes}, "0": {no}, "1": {no}}}')
+    assert await same_story(llm, pairs) == [False, False, True]
+    # a pair without a verdict: the reply is not used
+    assert await same_story(_FakeRerankLLM(f'{{"0": {yes}, "2": {yes}}}'), pairs) == [False] * 3
 
 
 async def test_duplicates_drop_nothing_when_the_chat_model_fails():
     from discover_app.pipeline.dedup import duplicates
 
     fresh = [_story("a", [1, 0, 0]), _story("b", [1, 0.01, 0])]
-    assert await duplicates(_FakeRerankLLM("no json"), fresh, [], lambda i: (i,)) == set()
+    assert await duplicates(_FakeRerankLLM("no json"), fresh, [], lambda i: (i,)) == {}
 
 
 async def test_build_feed_serves_one_copy_of_a_story(tmp_path, monkeypatch):
@@ -6335,6 +6882,59 @@ async def test_build_feed_serves_one_copy_of_a_story(tmp_path, monkeypatch):
     assert served == {3, 5}
 
 
+async def test_a_copy_of_a_shown_story_stays_out_when_the_model_changes_its_mind(tmp_path):
+    settings = _settings(tmp_path, feed_size=1)
+    init_db(settings)
+    with connection(settings) as conn:
+        _add_centroid(conn, [1.0, 0.0, 0.0, 0.0])
+        _add_candidate(conn, 1, "https://ok.ex/1", "earlier musk story", [0.7, 0.7, 0, 0])
+        _serve(conn, 1, "curated")
+        _add_candidate(conn, 2, "https://ok.ex/2", "musk story again", [0.7, 0.69, 0, 0])
+        _add_candidate(conn, 3, "https://ok.ex/3", "plague story", [1.0, 0, 0.05, 0])
+        _add_candidate(conn, 4, "https://ok.ex/4", "plague copy", [1.0, 0, 0.06, 0])
+        _add_candidate(conn, 5, "https://ok.ex/5", "comet story", [0.7, 0, 0, 0.7])
+        _add_candidate(conn, 6, "https://ok.ex/6", "comet copy", [0.7, 0, 0, 0.71])
+
+    fits = {
+        "musk story again": 0.95,
+        "plague story": 0.9,
+        "plague copy": 0.8,
+        "comet story": 0.6,
+        "comet copy": 0.5,
+    }
+
+    class LLM(_SameStoryLLM):
+        async def chat(self, messages, temperature: float = 0.0, **kwargs) -> str:
+            import json
+
+            prompt = messages[0]["content"]
+            if not prompt.startswith("You are curating"):
+                return await super().chat(messages, temperature, **kwargs)
+            listed = re.findall(r"^(\d+)\. (.*?) — ", prompt, re.M)
+            return json.dumps([{"i": int(i), "score": fits[t], "why": ""} for i, t in listed])
+
+    await build_feed(settings, LLM("", {"musk", "plague", "comet"}))
+    with connection(settings) as conn:
+        remembered = [
+            tuple(r)
+            for r in conn.execute(
+                "SELECT candidate_id, report_url, method, outcome FROM originals "
+                "WHERE method = 'copy' ORDER BY candidate_id"
+            )
+        ]
+    # one slot: the plague story is shown; the comet story is not, so its
+    # copy is not a repeat of anything yet
+    assert remembered == [
+        (2, "https://ok.ex/1", "copy", "dropped"),
+        (4, "https://ok.ex/3", "copy", "dropped"),
+    ]
+    # next morning the model calls no pair the same: the copies stay out
+    await build_feed(settings, LLM("", set()))
+    with connection(settings) as conn:
+        served = {r[0] for r in conn.execute("SELECT candidate_id FROM feed_items")}
+    assert served == {1, 3, 5}
+
+
 async def test_exploring_drops_a_story_for_you_already_has(tmp_path):
     settings = _settings(tmp_path, feed_size=10, broad_ratio=0.3)
     init_db(settings)
@@ -6350,7 +6950,11 @@ async def test_exploring_drops_a_story_for_you_already_has(tmp_path):
         broad = {
             r[0] for r in conn.execute("SELECT candidate_id FROM feed_items WHERE section='broad'")
         }
+        copies = conn.execute(
+            "SELECT candidate_id, report_url FROM originals WHERE method = 'copy'"
+        ).fetchall()
     assert broad == {11}
+    assert [tuple(r) for r in copies] == [(10, "https://hn.example/a")]
 
 
 def test_browser_names_itself_as_plain_chrome():
@@ -7107,6 +7711,96 @@ def test_second_opinion_models_listing(tmp_path, monkeypatch):
     assert down.status_code == 502 and down.json()["detail"] == "the endpoint answered 401"
 
 
+# --- the reader chat's model ---
+
+
+def _pick_app(tmp_path, monkeypatch, default, picked, **overrides):
+    """The chat app where ``picked-1`` answers with its own fake."""
+    from discover_app import app as app_mod
+
+    settings, client = _chat_app(
+        tmp_path, monkeypatch, default, llm_chat_model="default-1", **overrides
+    )
+    monkeypatch.setattr(
+        app_mod, "LLMClient", lambda s: picked if s.llm_chat_model == "picked-1" else default
+    )
+    return settings, client
+
+
+def test_chat_model_picked_on_the_setup_page_answers_the_chat(tmp_path, monkeypatch):
+    default = _ChatLLM([[("text", "From the default.")]])
+    picked = _ChatLLM([[("text", "OK")], [("text", "From the picked one.")]])
+    settings, client = _pick_app(tmp_path, monkeypatch, default, picked)
+    page = client.get("/setup").text
+    assert '<option value="">Default (default-1)</option>' in page and "__C" not in page
+    assert client.put("/setup/chat-model", json={"model": "picked-1"}).status_code == 204
+    assert '<option value="picked-1" selected>picked-1</option>' in client.get("/setup").text
+    assert settings.llm_chat_model == "default-1"  # ranking and translation keep it
+    ask = {"messages": [{"role": "user", "content": "Who flies?"}]}
+    assert _events(client.post("/read/1/chat", json=ask))[0]["text"] == "From the picked one."
+    assert default.calls == []
+    # back to the default: nothing to try
+    assert client.put("/setup/chat-model", json={"model": ""}).status_code == 204
+    assert _events(client.post("/read/1/chat", json=ask))[0]["text"] == "From the default."
+    assert len(picked.calls) == 2
+
+
+def test_chat_model_that_does_not_answer_is_not_kept(tmp_path, monkeypatch):
+    import asyncio
+
+    from openai import NotFoundError
+
+    from discover_app import chatmodel
+
+    class _Dead(_ChatLLM):
+        async def chat_stream(self, messages, **kwargs):
+            request = httpx.Request("POST", "http://llm.test/chat/completions")
+            raise NotFoundError("gone", response=httpx.Response(404, request=request), body=None)
+            yield
+
+    class _Slow(_ChatLLM):
+        async def chat_stream(self, messages, **kwargs):
+            await asyncio.sleep(5)
+            yield "text", "OK"
+
+    monkeypatch.setattr(chatmodel, "TRY_TIMEOUT_S", 0.05)
+    cases = [
+        (_Dead([]), "picked-1: the endpoint answered 404"),
+        (_Slow([]), "picked-1: no answer within 0 seconds"),
+        (_ChatLLM([[], []]), "picked-1: it sent an empty answer"),
+    ]
+    for n, (picked, problem) in enumerate(cases):
+        settings, client = _pick_app(tmp_path / str(n), monkeypatch, _ChatLLM([]), picked)
+        resp = client.put("/setup/chat-model", json={"model": "picked-1"})
+        assert resp.status_code == 502 and resp.json()["detail"] == problem
+        assert chatmodel.load(settings) == ""
+
+
+def test_chat_model_list_comes_from_the_configured_endpoint(tmp_path, monkeypatch):
+    from discover_app import secondopinion
+
+    async def listing(url, token):
+        return [url, token]
+
+    monkeypatch.setattr(secondopinion, "list_models", listing)
+    _, client = _pick_app(
+        tmp_path,
+        monkeypatch,
+        _ChatLLM([]),
+        _ChatLLM([]),
+        llm_base_url="http://gateway.test/v1",
+        llm_token="key",  # noqa: S106 - dummy
+    )
+    assert client.get("/setup/chat-model/models").json() == {
+        "models": ["http://gateway.test/v1", "key"]
+    }
+
+
+def test_chat_model_picker_is_hidden_while_the_chat_is_off(tmp_path, monkeypatch):
+    _, client = _pick_app(tmp_path, monkeypatch, _ChatLLM([]), _ChatLLM([]), reader_chat=False)
+    assert "<h2>Reader chat</h2>" not in client.get("/setup").text
+
+
 def test_second_opinion_is_labelled_in_the_pdf_and_for_transcribix():
     from discover_app.chat import ChatTurn, dumped_turns
     from discover_app.linkviews import BY_CHARS
@@ -7203,7 +7897,11 @@ class _OriginalsLLM:
     prompt ``search`` (both JSON objects), anything else ``other``. Keeps the
     prompts it was sent."""
 
-    def __init__(self, links=None, search=None, other: str = "[]") -> None:
+    def __init__(
+        self, links=None, search=None, other: str = "[]", free=None, query="openai model"
+    ) -> None:
+        self.free = free or {"reports": []}
+        self.query = query  # the search query for an unreadable story's event
         self.links = links or {"copy": False, "report": None, "primary": None, "credited": None}
         self.search = search or {"report": None}
         self.other = other
@@ -7216,6 +7914,10 @@ class _OriginalsLLM:
             return json.dumps(self.links)
         if prompt.startswith("A news story is below"):
             return json.dumps(self.search)
+        if prompt.startswith("A news story that cannot be read on its own page"):
+            return json.dumps(self.free)
+        if prompt.startswith("Write a web search query"):
+            return json.dumps({"query": self.query})
         return self.other
 
     async def aclose(self) -> None:
@@ -7350,6 +8052,27 @@ async def test_a_paywalled_original_is_linked_not_served(tmp_path, monkeypatch):
     _serve_pages(monkeypatch, {_COPY["url"]: _COPY_HTML})
     outcome = (await apply_originals(settings, _OriginalsLLM(links=_COPY_VERDICT), [_COPY]))[1]
     assert (outcome.outcome, outcome.serve) == ("kept", 1)
+
+
+async def test_a_foreign_original_is_linked_not_served(tmp_path, monkeypatch):
+    """An English story gave way to a Japanese one, readable in translation only."""
+    from discover_app.pipeline.originals import apply_originals, record_originals, sources
+
+    pages = {_COPY["url"]: _COPY_HTML, _VERGE: _JA_HTML.replace("{dialog}", "")}
+    _serve_pages(monkeypatch, pages)
+    llm = _OriginalsLLM(links=_COPY_VERDICT)
+    settings = _copy_db(tmp_path / "readable")
+    outcome = (await apply_originals(settings, llm, [_COPY]))[1]
+    assert (outcome.outcome, outcome.serve) == ("kept", 1)
+    with connection(settings) as conn:
+        record_originals(conn, [outcome])
+        assert ("Original", _VERGE) in sources(conn, 1)
+    # a story the reader cannot show itself still gives way
+    settings = _copy_db(tmp_path / "paywalled")
+    with connection(settings) as conn:
+        conn.execute("INSERT INTO page_checks(candidate_id, readable, paywall) VALUES(1, 1, 1)")
+    outcome = (await apply_originals(settings, llm, [_COPY]))[1]
+    assert outcome.outcome == "swapped"
 
 
 async def test_a_copy_of_a_served_kept_or_picked_original_is_dropped(tmp_path, monkeypatch):
@@ -7666,6 +8389,208 @@ def test_chat_and_pdf_carry_the_sources(tmp_path):
     assert f'Original: <a href="{_VERGE}">{_VERGE}</a>' in page
 
 
+_FREE = "https://free.example/times-story"
+_FREE_RESULTS = [
+    {"url": "https://copy.example/other", "title": "Own site", "snippet": ""},
+    {"url": "https://walled.example/r", "title": "Walled too", "snippet": ""},
+    {"url": _FREE, "title": "OpenAI's new model ...", "snippet": "free"},
+]
+
+
+def _walled_db(tmp_path):
+    """The story's page check says paywall."""
+    settings = _copy_db(tmp_path)
+    with connection(settings) as conn:
+        conn.execute("INSERT INTO page_checks(candidate_id, readable, paywall) VALUES(1, 1, 1)")
+    return settings
+
+
+def _serve_free(monkeypatch) -> None:
+    """The story's page and the first report are paywalled, the second is free."""
+    from discover_app.article import Page
+    from discover_app.pipeline import originals
+
+    async def page(settings, url, title, llm):
+        return {
+            _COPY["url"]: Page(_COPY_HTML.encode(), True, True),
+            "https://walled.example/r": Page(_REPORT_HTML.encode(), True, True),
+            _FREE: Page(_REPORT_HTML.encode(), True),
+        }.get(url)
+
+    monkeypatch.setattr(originals, "_page", page)
+
+
+async def test_a_site_that_refuses_the_reader_is_marked_blocked(tmp_path, monkeypatch):
+    """HTTP 403 and no browser to get past it: blocked. An empty page is not."""
+    from discover_app import article
+    from discover_app.pipeline import readable
+    from discover_app.pipeline.readable import PageCheck
+    from discover_app.reader import Refused
+
+    settings = _settings(tmp_path, browser_ws_url="")
+    init_db(settings)
+
+    async def load(url, timeout_s, proxy=None):
+        if "walled" in url:
+            raise Refused("HTTP 403")
+        return None
+
+    monkeypatch.setattr("discover_app.article.load_html", load)
+    assert await _check_page(settings, "https://ex.com/walled", "T", None) == PageCheck(
+        False, None, blocked=True
+    )
+    assert article.was_refused("https://ex.com/walled")
+    assert await _check_page(settings, "https://ex.com/empty", "T", None) == PageCheck(False, None)
+    assert not article.was_refused("https://ex.com/empty")
+
+    # the mark is stored with the check and read back
+    async def blocked(settings, url, title, llm):
+        return PageCheck(False, None, blocked=True)
+
+    monkeypatch.setattr(readable, "check_page", blocked)
+    with connection(settings) as conn:
+        _add_candidate(conn, 1, "https://ex.com/walled", "T", [0, 1.0, 0, 0])
+    items = [(1, "https://ex.com/walled", "T")]
+    assert (await readable.check_pages(settings, items))[1].blocked
+    assert (await readable.check_pages(settings, items))[1] == PageCheck(False, None, False, True)
+
+
+async def test_a_blocked_story_gives_way_to_a_free_report(tmp_path, monkeypatch):
+    """A story on a site that refuses the reader is treated like a paywalled one."""
+    from discover_app.article import Page
+    from discover_app.pipeline import originals
+    from discover_app.pipeline.originals import apply_originals, record_originals, sources
+    from discover_app.pipeline.output import current_items
+    from discover_app.ui import _card, _sources
+
+    settings = _copy_db(tmp_path)
+    with connection(settings) as conn:
+        conn.execute(
+            "INSERT INTO page_checks(candidate_id, readable, paywall, blocked) VALUES(1, 0, 0, 1)"
+        )
+
+    async def page(settings, url, title, llm):
+        return Page(_REPORT_HTML.encode(), True) if url == _FREE else None
+
+    monkeypatch.setattr(originals, "_page", page)
+    llm = _OriginalsLLM(free={"reports": [1]})  # the own site is filtered out
+    outcome = (await apply_originals(settings, llm, [_COPY], _FakeSearch(_FREE_RESULTS)))[1]
+    assert (outcome.outcome, outcome.found.method) == ("swapped", "free")
+    assert outcome.found.report_url == _FREE
+    with connection(settings) as conn:
+        record_originals(conn, [outcome])
+        assert sources(conn, outcome.serve) == [("Blocks the reader", _COPY["url"])]
+        conn.execute(
+            "INSERT INTO feed_items(rank, section, candidate_id, score, reason, cycle_ts) "
+            "VALUES(0, 'curated', 1, 0.9, '', 't1')"
+        )
+        conn.execute("INSERT INTO meta(key, value) VALUES('last_cycle_ts', 't1')")
+        card = _card(dict(current_items(conn)[0]), new_tab=False)
+    assert '<span class="chip walled" title="Blocks the reader: opens the original page">' in card
+    line = _sources([("Blocks the reader", _COPY["url"])])
+    assert 'Blocks the reader: <a class="chip walled" href="https://copy.example/a"' in line
+
+
+async def test_a_story_without_text_gives_way_to_a_report_the_reader_shows(tmp_path, monkeypatch):
+    """A page that loaded but gave the reader no article text is neither
+    paywalled nor blocked: it still gets a stand-in, the primary source first."""
+    from discover_app.article import Page
+    from discover_app.pipeline import originals
+    from discover_app.pipeline.originals import apply_originals, record_originals, sources
+    from discover_app.ui import _sources
+
+    settings = _copy_db(tmp_path)
+    with connection(settings) as conn:
+        conn.execute("INSERT INTO page_checks(candidate_id, readable) VALUES(1, 0)")
+
+    async def page(settings, url, title, llm):
+        return Page(_REPORT_HTML.encode(), True) if url == _FREE else None
+
+    monkeypatch.setattr(originals, "_page", page)
+    llm = _OriginalsLLM(free={"reports": [1]})  # the own site is filtered out
+    search = _FakeSearch(_FREE_RESULTS)
+    outcome = (await apply_originals(settings, llm, [_COPY], search))[1]
+    # the headline first (B), then the event (C)
+    assert search.queries == ['"OpenAI ships a model"', "openai model"]
+    query, judge = llm.prompts[-2:]
+    assert "a page that is itself the thing" in query and "https://copy.example/a — " in query
+    assert "first the primary source" in judge
+    assert (outcome.outcome, outcome.found.method) == ("swapped", "free")
+    assert outcome.found.report_url == _FREE
+    with connection(settings) as conn:
+        record_originals(conn, [outcome])
+        assert sources(conn, outcome.serve) == [("In place of", _COPY["url"])]
+    line = _sources([("In place of", _COPY["url"])])
+    assert '<span>In place of: <a href="https://copy.example/a"' in line  # no wall, no red chip
+
+
+async def test_a_paywalled_story_gives_way_to_a_free_report(tmp_path, monkeypatch):
+    from discover_app.pipeline.originals import apply_originals, record_originals, sources
+
+    settings = _walled_db(tmp_path)
+    _serve_free(monkeypatch)
+    llm = _OriginalsLLM(free={"reports": [0, 1, 1, 9]})  # the own site is filtered out
+    search = _FakeSearch(_FREE_RESULTS)
+    outcome = (await apply_originals(settings, llm, [_COPY], search))[1]
+    # its own reporting, so no search for an original (B); the event, not the headline
+    assert search.queries == ["openai model"]
+    assert "0. walled.example — Walled too" in llm.prompts[-1]
+    assert (outcome.outcome, outcome.found.method) == ("swapped", "free")
+    assert outcome.found.report_url == _FREE
+    with connection(settings) as conn:
+        record_originals(conn, [outcome])
+        assert sources(conn, outcome.serve) == [("Paywall", _COPY["url"])]
+        # a free report is not the outlet that reported first
+        assert conn.execute("SELECT count(*) FROM original_hosts").fetchone()[0] == 0
+        title = conn.execute(
+            "SELECT title FROM candidates WHERE id = ?", (outcome.serve,)
+        ).fetchone()[0]
+    assert title == "OpenAI's new model, explained"  # the page's own, not the result's
+
+
+async def test_a_paywalled_story_without_a_free_report_stays(tmp_path, monkeypatch):
+    from discover_app.pipeline.originals import apply_originals
+
+    settings = _walled_db(tmp_path)
+    _serve_free(monkeypatch)
+    search = _FakeSearch(_FREE_RESULTS)
+    # the model names only the report that is paywalled itself
+    outcome = (
+        await apply_originals(settings, _OriginalsLLM(free={"reports": [0]}), [_COPY], search)
+    )[1]
+    assert (outcome.outcome, outcome.serve, outcome.found.report_url) == ("kept", 1, None)
+    # a story without an event (an opinion piece) is not searched
+    search = _FakeSearch(_FREE_RESULTS)
+    llm = _OriginalsLLM(free={"reports": [1]}, query="")
+    with connection(settings) as conn:
+        conn.execute("DELETE FROM originals")
+    assert (await apply_originals(settings, llm, [_COPY], search))[1].outcome == "kept"
+    assert search.queries == []
+    # without the paywall verdict nothing is searched
+    settings2 = _copy_db(tmp_path / "plain")
+    search = _FakeSearch(_FREE_RESULTS)
+    await apply_originals(settings2, _OriginalsLLM(free={"reports": [1]}), [_COPY], search)
+    assert search.queries == []
+
+
+def test_reader_links_the_paywalled_story_on_a_red_chip():
+    from discover_app.ui import render_reader
+
+    item = {"id": 1, "url": "https://ex.com/a", "title": "An article"}
+    page = render_reader(
+        item,
+        "<p>Text.</p>",
+        False,
+        None,
+        False,
+        sources=[("Paywall", "https://www.thetimes.com/a")],
+    )
+    assert (
+        '<span>Paywall: <a class="chip walled" href="https://www.thetimes.com/a" '
+        'rel="noreferrer">thetimes.com</a></span>'
+    ) in page
+
+
 async def test_judge_search_leaves_a_story_that_is_the_source_itself():
     from discover_app.pipeline.originals import judge_search
 
@@ -7959,9 +8884,49 @@ def test_a_paywalled_story_is_marked_and_its_reader_links_the_rest(tmp_path, mon
     plus, free = (_card(row, new_tab=False) for row in rows)
     walled = '<span class="chip walled" title="Paywall">plus.ex</span>'
     assert walled in plus and "Paywall" not in free and "walled" not in free
+    assert 'class="chip">free.ex' in free  # not in place of a paywalled story
+
+    # story 2 serves in place of the paywalled story 1: its chip is blue
+    stands_in = '<span class="chip free" title="In place of a story the reader cannot show">'
+    with connection(settings) as conn:
+        conn.execute(
+            "INSERT INTO originals(candidate_id, report_candidate_id, method, outcome) "
+            "VALUES(1, 2, 'free', 'swapped')"
+        )
+        rows = [dict(row) for row in current_items(conn)]
+    assert stands_in + "free.ex</span>" in _card(rows[1], new_tab=False)
+    assert stands_in not in _card(rows[0], new_tab=False)
+    assert stands_in in client.get("/read/2").text
 
     page = client.get("/read/1").text
     assert "The first lines of the story." in page and walled in page
     assert '<p class="paywall">' in page and "Continue at plus.ex" in page
     assert '<a href="https://www.plus.ex/story" rel="noreferrer">' in page
     assert 'class="paywall"' not in client.get("/read/2").text
+
+
+def test_a_missed_cycle_is_made_up_once(tmp_path):
+    """A start after a cycle that built no feed runs it, and only once."""
+    from discover_app.db import set_meta
+    from discover_app.scheduler import build_scheduler, missed_cycle
+
+    settings = _settings(tmp_path, cycle_cron="0 4 * * *")
+    init_db(settings)
+    at = lambda text: datetime.fromisoformat(text).replace(tzinfo=UTC)  # noqa: E731
+    assert missed_cycle(settings, at("2026-12-13T04:01:11")) is None  # no feed yet: setup builds it
+
+    with connection(settings) as conn:
+        set_meta(conn, "last_cycle_ts", "2026-12-12T04:01:20.5+00:00")
+    assert missed_cycle(settings, at("2026-12-12T15:00:00")) is None  # restart on the same day
+    assert missed_cycle(settings, at("2026-12-13T03:59:00")) is None
+    # died in the cycle of the 13th; after days without the app the latest one counts
+    assert missed_cycle(settings, at("2026-12-13T04:01:11")) == at("2026-12-13T04:00:00")
+    assert missed_cycle(settings, at("2026-12-15T09:00:00")) == at("2026-12-15T04:00:00")
+
+    jobs = {job.id for job in build_scheduler(settings).get_jobs()}
+    assert "cycle_catchup" in jobs and "cycle" in jobs
+    # the run that makes it up died as well: the next start leaves it alone
+    assert "cycle_catchup" not in {job.id for job in build_scheduler(settings).get_jobs()}
+    with connection(settings) as conn:
+        tried = get_meta(conn, "cycle_catchup_for")
+    assert missed_cycle(settings, datetime.fromisoformat(tried)) is None

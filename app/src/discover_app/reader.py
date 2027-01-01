@@ -19,6 +19,7 @@ import html
 import json
 import logging
 import re
+from itertools import groupby
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -37,7 +38,8 @@ MIN_TEXT_CHARS = 400
 # full stop. Real articles measured 12-28 words per sentence.
 MIN_SENTENCES = 3
 MAX_WORDS_PER_SENTENCE = 60
-_SENTENCE_END = re.compile(r"[.!?…][\"'»«“”)\]]*(?:\s|$)")
+# Chinese and Japanese sentences end in marks of their own, without a space.
+_SENTENCE_END = re.compile(r"[.!?…][\"'»«“”)\]]*(?:\s|$)|[。！？]")
 
 _BLOCK = {"p": "p", "quote": "blockquote"}
 _HEADS = {"h1": "h2", "h2": "h2", "h3": "h3"}  # the page title is the only <h1>
@@ -107,10 +109,18 @@ def hide_reads_from_access_log() -> None:
         access.addFilter(_NoReads())
 
 
+class Refused(httpx.HTTPError):
+    """The server refused the request: a bot wall, a login or a rate limit."""
+
+
+_REFUSALS = (401, 403, 429)
+
+
 async def load_html(url: str, timeout_s: float, proxy: str | None = None) -> bytes | None:
     """The page's raw HTML, or None if the server answers with something that
     is not an HTML page. Raises ``httpx.HTTPError`` when the page could not be
-    loaded at all (timeout, dropped connection). ``proxy``: the HTTP proxy
+    loaded at all (timeout, dropped connection), and its subclass ``Refused``
+    when the server refused the request. ``proxy``: the HTTP proxy
     the request leaves through, if any.
     Bytes, not text: many pages declare their charset only in a <meta> tag,
     which trafilatura's own encoding detection reads."""
@@ -122,6 +132,8 @@ async def load_html(url: str, timeout_s: float, proxy: str | None = None) -> byt
         ) as client,
         client.stream("GET", url) as resp,
     ):
+        if resp.status_code in _REFUSALS:
+            raise Refused(f"HTTP {resp.status_code}")
         if resp.status_code != 200 or "html" not in resp.headers.get("content-type", ""):
             return None
         body = b""
@@ -441,6 +453,150 @@ def _is_prose(text: str) -> bool:
     )
 
 
+def _main_text(tree: etree._Element, url: str) -> etree._Element | None:
+    """The page's main text as trafilatura's <main>, or None when it is not
+    prose."""
+    xml = trafilatura.extract(
+        tree,
+        url=url,
+        output_format="xml",
+        include_images=False,
+        include_links=False,
+        include_tables=False,
+        include_comments=False,
+        include_formatting=True,
+    )
+    if not xml:
+        return None
+    main = etree.fromstring(xml.encode()).find("main")
+    if main is None or not _is_prose(_TOKEN.sub(" ", " ".join(main.itertext()))):
+        return None
+    return main
+
+
+# A block of links: this many links or more, and this share of its words in them.
+_LINK_BLOCK_LINKS = 3
+_LINK_BLOCK_SHARE = 0.8
+_LINK_BLOCK_WORDS = 20
+
+
+def _drop_link_blocks(tree: etree._Element) -> bool:
+    """Take the blocks that are lists of links (related stories, teasers,
+    menus) out of the page; whether there were any."""
+    dropped = False
+    for block in list(tree.iter("div", "section", "aside", "nav", "ul", "ol")):
+        if not any(a is tree for a in block.iterancestors()):
+            continue  # the tree itself, or gone with a block around it
+        words = len("".join(block.itertext()).split())
+        links = list(block.iter("a"))
+        if words < _LINK_BLOCK_WORDS or len(links) < _LINK_BLOCK_LINKS:
+            continue
+        linked = sum(len("".join(a.itertext()).split()) for a in links)
+        if linked >= _LINK_BLOCK_SHARE * words:
+            block.drop_tree()
+            dropped = True
+    return dropped
+
+
+_DIALOG_KEY = 60  # characters without spaces: a sentence, not a button
+# Less than this share of the article's text, and the extraction lost it.
+_KEPT_SHARE = 0.8
+
+
+def _without_dialogs(tree: etree._Element, main: etree._Element, url: str) -> etree._Element | None:
+    """``main`` without the text of the page's dialogs. Consent tools leave
+    theirs in the page, hidden or not, and their legal text can be longer than
+    the article. When it got into ``main``, the page is extracted again
+    without the dialogs, which also gives the cleaner text. On some pages the
+    extractor then misses the article: there the dialogs' paragraphs are taken
+    out of ``main``. A dialog that holds an <article> is left alone."""
+    dialogs = [
+        dialog
+        for dialog in tree.xpath('//*[@role="dialog" or @role="alertdialog"]')
+        if dialog.find(".//article") is None
+    ]
+    legal = _compact(" ".join("".join(dialog.itertext()) for dialog in dialogs))
+    dropped = False
+    for theirs, run in groupby(list(main), lambda el: _compact("".join(el.itertext())) in legal):
+        blocks = list(run)
+        # a short line alone (a name, a button) may be the article's own
+        if theirs and any(len(_compact("".join(el.itertext()))) >= _DIALOG_KEY for el in blocks):
+            for el in blocks:
+                main.remove(el)
+            dropped = True
+    if not dropped:
+        return main
+    for dialog in dialogs:
+        if dialog.getparent() is not None:
+            dialog.drop_tree()
+    again = _main_text(tree, url)
+    article = _compact("".join(main.itertext()))
+    if again is not None and len(_compact("".join(again.itertext()))) >= _KEPT_SHARE * len(article):
+        return again
+    return main if _is_prose(_TOKEN.sub(" ", " ".join(main.itertext()))) else None
+
+
+# A post on a social network names its author with a handle where an article
+# has its headline: "Name (@handle)", some with the network's name after it.
+_HANDLE_TITLE = re.compile(r"\(@[\w.@-]+\)(?: on \w+)?\s*$")
+_HANDLE = re.compile(r"\s*@\S+\s*")
+_POST_KEY = 60  # characters without spaces that tell one post from another
+# Less than this many letters around a post is a counter, a date or a button.
+_POST_LETTERS = 15
+
+
+def _compact(text: str) -> str:
+    return "".join(text.split()).casefold()
+
+
+def _post_text(tree: etree._Element) -> str | None:
+    """The text of the post the page stands for, by its own metadata, or None
+    when the page is not a post. A long post may be cut off there."""
+    meta = {el.get("property"): el.get("content") or "" for el in tree.iter("meta")}
+    if not _HANDLE_TITLE.search(meta.get("og:title", "")):
+        return None
+    return meta.get("og:description")
+
+
+def _post_first(main: etree._Element, post: str) -> None:
+    """Start the text with the linked post. The page shows it inside its
+    thread: the posts around it follow under a heading, without the counters,
+    dates and headings between them. Unchanged when the post is not found."""
+    whole = _compact(post)
+    key = whole[:_POST_KEY].rstrip("…")
+    if not key:
+        return
+    texts = main.iter("p", "quote", "item")
+    first = next((el for el in texts if _compact("".join(el.itertext())).startswith(key)), None)
+    if first is None:
+        return
+    linked = [first]
+    after = whole[len(_compact("".join(first.itertext()))) :]
+    for el in first.itersiblings():
+        # its pictures and its other paragraphs, in their order
+        text = _compact(_TOKEN.sub("", "".join(el.itertext())))
+        if el.tag == "head" or not after.startswith(text):
+            break
+        after = after[len(text) :]
+        linked.append(el)
+    for el in linked:
+        el.getparent().remove(el)
+        if el.tag == "item":
+            el.tag = "p"
+    for el in list(main):
+        text = "".join(el.itertext())
+        letters = sum(c.isalpha() for c in text)
+        if el.tag == "head" or (
+            not _TOKEN.search(text) and (letters < _POST_LETTERS or _HANDLE.fullmatch(text))
+        ):
+            main.remove(el)
+    if len(main):
+        thread = etree.Element("head", rend="h2")
+        thread.text = "Thread"
+        linked.append(thread)
+    main[:0] = linked
+
+
 def extract_article(
     page_html: bytes | str, url: str, title: str | None = None, image: str | None = None
 ) -> str | None:
@@ -458,25 +614,21 @@ def extract_blocks(
     tree = trafilatura.load_html(page_html)
     if tree is None:
         return None
+    post = _post_text(tree)
     figures = _take_figures(tree, url, image)
     # trafilatura may take a <pre> for a quote and run its lines together
     texts = ("".join(pre.itertext()) for pre in tree.iter("pre"))
     pres = {_words(text): text for text in texts if text.strip()}
-    xml = trafilatura.extract(
-        tree,
-        url=url,
-        output_format="xml",
-        include_images=False,
-        include_links=False,
-        include_tables=False,
-        include_comments=False,
-        include_formatting=True,
-    )
-    if not xml:
+    main = _main_text(tree, url)
+    if main is None and _drop_link_blocks(tree):
+        # a list of other stories next to the article can cost it its text
+        main = _main_text(tree, url)
+    if main is not None:
+        main = _without_dialogs(tree, main, url)
+    if main is None:
         return None
-    main = etree.fromstring(xml.encode()).find("main")
-    if main is None or not _is_prose(_TOKEN.sub(" ", " ".join(main.itertext()))):
-        return None
+    if post:
+        _post_first(main, post)
     # Most articles repeat their headline as the first heading.
     first = main[0] if len(main) else None
     if (

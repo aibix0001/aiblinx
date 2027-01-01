@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from .html_text import card_summary
+from .langs import lang_name, third_language
 
 
 def _age(iso_str: str | None) -> str:
@@ -88,14 +89,17 @@ _ICON_DOWN = (
 
 def _sources(links: list[tuple[str, str]]) -> str:
     """The line under the reader's headline: the original report, the primary
-    source, or the copy the story was found through, each linked by host.
+    source, the copy the story was found through, or the story a report
+    stands in for (a paywalled or blocked one's host on the red chip), each
+    linked by host.
     "_" is escaped so the line can't hold a template placeholder."""
     parts = []
     for label, url in links:
         href, host = _http(url), (urlsplit(url).hostname or "").removeprefix("www.")
         if href and host:
+            walled = ' class="chip walled"' if label in ("Paywall", "Blocks the reader") else ""
             parts.append(
-                f'<span>{html.escape(label)}: <a href="{html.escape(href, quote=True)}" '
+                f'<span>{html.escape(label)}: <a{walled} href="{html.escape(href, quote=True)}" '
                 f'rel="noreferrer">{html.escape(host)}</a></span>'
             )
     line = f'<p class="sources">{"".join(parts)}</p>\n' if parts else ""
@@ -104,7 +108,9 @@ def _sources(links: list[tuple[str, str]]) -> str:
 
 def _meta(item: dict) -> str:
     """Source chip, "Hacker News" and age: the line above a title. A
-    paywalled story's chip is red."""
+    paywalled story's chip is red, and so is that of a story whose site
+    refuses the reader; that of a report serving in place of a story the
+    reader cannot show is blue (CI teal)."""
     host = (urlsplit(item.get("url") or "").hostname or "").removeprefix("www.")
     meta = [html.escape(host)] if host else []
     if item.get("source") == "hackernews":
@@ -112,13 +118,36 @@ def _meta(item: dict) -> str:
     age = _age(item.get("published_at"))
     if age:
         meta.append(age)
-    chip = (
-        '<span class="chip walled" title="Paywall">'
-        if item.get("paywall")
-        else '<span class="chip">'
-    )
-    return "".join(
+    if item.get("paywall"):
+        chip = '<span class="chip walled" title="Paywall">'
+    elif item.get("blocked"):
+        chip = '<span class="chip walled" title="Blocks the reader: opens the original page">'
+    elif item.get("free"):
+        chip = '<span class="chip free" title="In place of a story the reader cannot show">'
+    else:
+        chip = '<span class="chip">'
+    line = "".join(
         f"{chip}{m}</span>" if i == 0 and host else f"<span>{m}</span>" for i, m in enumerate(meta)
+    )
+    if _translated_title(item):
+        line += _lang_chip(item["lang"], "en")
+    return line
+
+
+def _translated_title(item: dict) -> str | None:
+    """The English title of a feed story in a third language, when it has one."""
+    return item.get("title_tr") if third_language(item.get("lang")) else None
+
+
+def _lang_chip(src: str, dst: str, toggled: bool = False) -> str:
+    """The chip of a story in a third language: "NL → EN", the language's name
+    on hover. ``toggled``: one chip per version in the reader, swapped along
+    with the text by the DE / EN button; the English one shows first."""
+    attrs = f' data-lang="{dst}"{" hidden" if dst == "de" else ""}' if toggled else ""
+    name = html.escape(lang_name(src))
+    return (
+        f'<span class="chip lang"{attrs} title="Translated from {name}">'
+        f"{html.escape(src.upper())} → {dst.upper()}</span>"
     )
 
 
@@ -196,9 +225,13 @@ def _card(item: dict, new_tab: bool, explore: bool = False) -> str:
     meta_html = _meta(item)
     # noreferrer either way: publishers never learn where the reader came from
     link_attrs = 'rel="noopener noreferrer" target="_blank"' if new_tab else 'rel="noreferrer"'
-    title_text = _plain(item.get("title")) or item.get("url") or ""
+    english = _translated_title(item)
+    title_text = english or _plain(item.get("title")) or item.get("url") or ""
     title = html.escape(title_text)
+    # a third language's summary is left out: it is not translated
     summary_text = _plain(card_summary(item.get("snippet"), item.get("description")))
+    if english:
+        summary_text = ""
     summary = "" if repeats_title(summary_text, title_text) else html.escape(summary_text)
     why = html.escape(item.get("reason") or "")
     image = _http(item.get("image_url"))
@@ -249,8 +282,19 @@ _TOPIC = (
 )
 
 
+_FIND = """\
+<form class="find" role="search" onsubmit="findSaved(event)">
+  <input type="search" id="find-q" maxlength="300" autocomplete="off" enterkeyhint="search"
+    placeholder="Find a saved story" aria-label="Find a saved story"
+    oninput="if (!this.value) findSaved(event)">
+</form>
+<div class="panel" id="find-out" hidden></div>
+"""
+
+
 def _saved_row(save: dict, new_tab: bool) -> str:
-    url = _http(save.get("url")) or "#"
+    # the reader, which keeps a saved story's text (app.read_saved)
+    url = f"/read/saved/{int(save['id'])}" if _http(save.get("url")) else "#"
     host = (urlsplit(save.get("url") or "").hostname or "").removeprefix("www.")
     title = html.escape(_plain(save.get("title")) or save.get("url") or "")
     target = ' target="_blank"' if new_tab else ""
@@ -275,7 +319,7 @@ def render_page(
     ``saved`` flag and latest ``interest`` ("up" / "down" / None).
     topics: dicts with name, selected (the exploring-section picker).
     new_tab: open article links in a new tab instead of the feed's own.
-    saves: the local Saved list, newest first (url, title).
+    saves: the local Saved list, newest first (id, url, title).
     linkwarden: whether saves also go to Linkwarden (labels and hints).
     has_profile: False until something is saved, upvoted or bookmarked — the
     "For you" section then explains how it starts instead of looking broken."""
@@ -335,6 +379,9 @@ def render_page(
     return (
         # a JS string literal; entities mean nothing inside <script>
         _PAGE.replace("__CYCLE__", json.dumps(cycle).replace("</", "<\\/"))
+        .replace("__NEW_TAB__", "true" if new_tab else "false")
+        # the search runs over the mirror of the Linkwarden links
+        .replace("__FIND__", _FIND if linkwarden else "")
         .replace("__HEAD__", HEAD_TAGS)
         .replace("__THEME__", THEME_CSS)
         .replace("__CARD__", CARD_CSS)
@@ -389,12 +436,15 @@ def render_reader(
     archived: whether the story's save is in Archive (no effect on the feed).
     translation: {"lang", "title", "body"} with ``lang`` the article's own
     language ("de" / "en"): both versions go into the page and a DE / EN
-    toggle swaps them. The article always opens in its own language.
+    toggle swaps them. The article always opens in its own language. For a
+    third language (``langs.third_language``) "title" / "body" are the English
+    version and "title_de" / "body_de" the German one: the page holds those
+    two only, opens in English, and a chip names the language they come from.
     chat: whether the chat about the story sits under the text; with
     ``linkwarden`` a discussion goes to the saved link as a PDF.
     second: the second-opinion model that "Check answers" asks; "" = none.
     learn: whether the page reports a read of the text (``LEARN_JS``).
-    highlights: the story's marks by text (``{"orig": [...], "tr": [...]}``)
+    highlights: the story's marks by text (``{"orig": [...], "tr": [...], "de": [...]}``)
     for the highlighter; None = no highlighter (a video).
     pdf: with ``linkwarden``, the saved link's PDF of ours: ``{"turns": n or
     None, "stale": bool}``, for "Update PDF".
@@ -415,22 +465,42 @@ def render_reader(
         f'<div class="article" data-variant="orig">\n{body}\n</div>',
         "",
     )
+    chips = ""
     if translation:
         src = translation["lang"]
-        dst = "en" if src == "de" else "de"
-        headline = (
-            f'<h1 lang="{src}" data-lang="{src}">{title}</h1>'
-            f'<h1 lang="{dst}" data-lang="{dst}" hidden>{html.escape(translation["title"])}</h1>'
-        )
-        article = (
-            f'<div class="article" lang="{src}" data-lang="{src}" data-variant="orig">\n'
-            f"{body}\n</div>\n"
-            f'<div class="article" lang="{dst}" data-lang="{dst}" data-variant="tr" hidden>\n'
-            f"{translation['body']}\n</div>"
-        )
-        lang_button = (
-            f'<button class="icon-btn size" onclick="switchLang(this)" '
-            f'aria-label="{_READ_IN[dst]}">{dst.upper()}</button>'
+        tr = (translation["title"], translation["body"])
+        if third_language(src):
+            # (language, variant, title, body): the English version first
+            versions = [
+                (lang, variant, html.escape(t), b)
+                for lang, variant, (t, b) in (
+                    ("en", "tr", tr),
+                    ("de", "de", (translation.get("title_de"), translation.get("body_de"))),
+                )
+                if b
+            ]
+            toggled = len(versions) > 1
+            chips = "".join(_lang_chip(src, lang, toggled) for lang, *_ in versions)
+            title = versions[0][2]
+        else:
+            dst = "en" if src == "de" else "de"
+            versions = [(src, "orig", title, body), (dst, "tr", html.escape(tr[0]), tr[1])]
+        if len(versions) > 1:
+            headline = "".join(
+                f'<h1 lang="{lang}" data-lang="{lang}"{" hidden" if i else ""}>{t}</h1>'
+                for i, (lang, _, t, _) in enumerate(versions)
+            )
+            lang_button = (
+                f'<button class="icon-btn size" onclick="switchLang(this)" '
+                f'aria-label="{_READ_IN[versions[1][0]]}">{versions[1][0].upper()}</button>'
+            )
+        else:
+            headline = f'<h1 lang="{versions[0][0]}">{title}</h1>'
+        toggle = len(versions) > 1  # data-lang: what the DE / EN button swaps
+        article = "\n".join(
+            f'<div class="article" lang="{lang}"{f' data-lang="{lang}"' if toggle else ""} '
+            f'data-variant="{variant}"{" hidden" if i else ""}>\n{b}\n</div>'
+            for i, (lang, variant, _, b) in enumerate(versions)
         )
     host = html.escape((urlsplit(url).hostname or "").removeprefix("www."))
     paywall = (
@@ -459,7 +529,7 @@ def render_reader(
         .replace("__SECTION__", "curated" if promoted is None else "broad")
         .replace("__ACTIONBAR__", _actions(saved, interest, promoted, explored, archived))
         .replace("__URL__", html.escape(url, quote=True))
-        .replace("__META__", _meta(item))
+        .replace("__META__", _meta(item) + chips)
         .replace("__FIGURE__", figure)
         .replace("__LANGBTN__", lang_button)
         .replace("__HEADLINE__", headline)
@@ -551,7 +621,7 @@ THEME_CSS = """\
   --bg: #D5DAE3; --bar: rgba(213, 218, 227, 0.88); --card: #FFFFFF; --ink: #1B2A4A;
   --muted: #64748B; --line: #D1D5DB; --chip: #D5DAE3; --btn: #D5DAE3; --btn-ink: #1B2A4A;
   --on: #1B2A4A; --on-ink: #FFFFFF; --save-on: #1A7A82; --save-on-ink: #FFFFFF;
-  --img: #D1D5DB; --accent: #2B9EA5;
+  --img: #D1D5DB; --accent: #2B9EA5; --tr-chip: #CFFAFE; --tr-chip-ink: #155E75;
   --font-body: Calibri, Carlito, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-head: "Trebuchet MS", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
 }
@@ -560,12 +630,14 @@ THEME_CSS = """\
     --bg: #1B2A4A; --bar: rgba(27, 42, 74, 0.88); --card: #1E293B; --ink: #FFFFFF;
     --muted: #D1D5DB; --line: #334155; --chip: #334155; --btn: #334155; --btn-ink: #FFFFFF;
     --on: #FFFFFF; --on-ink: #1B2A4A; --img: #334155;
+    --tr-chip: #164E63; --tr-chip-ink: #A5F3FC;
   }
 }
 :root[data-theme="dark"] {
   --bg: #1B2A4A; --bar: rgba(27, 42, 74, 0.88); --card: #1E293B; --ink: #FFFFFF;
   --muted: #D1D5DB; --line: #334155; --chip: #334155; --btn: #334155; --btn-ink: #FFFFFF;
   --on: #FFFFFF; --on-ink: #1B2A4A; --img: #334155;
+  --tr-chip: #164E63; --tr-chip-ink: #A5F3FC;
 }
 h1, h2, h3, .wordmark { font-family: var(--font-head); }
 /* the wordmark: "aib" (the maker's prefix) + "linx" on the teal highlight */
@@ -617,6 +689,10 @@ body {
 .meta .chip + span::before { content: none; margin: 0; }
 .chip { padding: 3px 8px; border-radius: 7px; background: var(--chip); color: var(--ink); }
 .meta .chip.walled { background: #E8636A; color: #FFFFFF; }  /* a paywall: CI coral */
+.meta .chip.free { background: #2B9EA5; color: #FFFFFF; }  /* for a paywalled story: CI teal */
+/* a story translated from a third language: a soft cyan tint, a note, no alarm */
+.meta .chip.lang { background: var(--tr-chip); color: var(--tr-chip-ink); }
+.meta span + .chip.lang::before { content: none; margin: 0; }
 h2 { margin: 0; font-size: 22px; line-height: 1.18; font-weight: 680; letter-spacing: -0.01em; }
 h2 a { color: inherit; text-decoration: none; }
 .summary {
@@ -1412,6 +1488,13 @@ label.topic {
   color: var(--ink); font-weight: 600; font-size: 16px; line-height: 1.3; text-decoration: none;
 }
 .saved-list span { color: var(--muted); font-size: 13px; }
+.saved-list span a { color: inherit; font: inherit; text-decoration: underline; }
+.saved-list p { margin: 4px 0 0; color: var(--muted); font-size: 14px; line-height: 1.4; }
+.find input {
+  width: 100%; height: 48px; padding: 0 18px; border: 0; border-radius: 999px;
+  background: var(--card); color: var(--ink); font: inherit; font-size: 16px;
+}
+.find-note { margin: 0 6px; color: var(--muted); font-size: 14px; }
 @media (min-width: 700px) { main { padding-top: 16px; } .panel { gap: 20px; } }
 </style>
 </head>
@@ -1454,8 +1537,10 @@ __BROAD__
 </details>
 </section>
 <section class="panel" id="saved" hidden>
+__FIND__<div class="panel" id="saved-all">
 <div class="saved-head"><h2>Saved · __SAVED_COUNT__</h2><p>__SAVED_NOTE__</p></div>
 __SAVED__
+</div>
 <p class="panel-foot"><a href="/setup">Setup: imports, topics and connections</a></p>
 </section>
 </main>
@@ -1516,6 +1601,60 @@ function tab(btn, restoring) {
 }
 if (['broad', 'saved'].includes(location.hash.slice(1))) {
   tab(document.querySelector(`[data-panel="${location.hash.slice(1)}"]`), true);
+}
+// Find a saved story: the results take the place of the Saved list until
+// the box is cleared.
+const NEW_TAB = __NEW_TAB__;
+function findLink(href, text) {
+  const a = document.createElement('a');
+  a.href = href || '#'; a.rel = 'noreferrer'; a.textContent = text;
+  if (NEW_TAB) a.target = '_blank';
+  return a;
+}
+async function findSaved(ev) {
+  ev.preventDefault();
+  const box = document.getElementById('find-q'), q = box.value.trim();
+  if (ev.type === 'submit') box.blur();  // a phone puts its keyboard away
+  const out = document.getElementById('find-out');
+  const all = document.getElementById('saved-all');
+  out.hidden = !q; all.hidden = !!q;
+  if (!q) return;
+  const note = text => {
+    const p = document.createElement('p');
+    p.className = 'empty'; p.textContent = text;
+    out.replaceChildren(p);
+  };
+  note('Searching…');
+  try {
+    const resp = await fetch('/find?q=' + encodeURIComponent(q), {cache: 'no-store'});
+    if (!resp.ok) throw new Error(resp.status);
+    const data = await resp.json();
+    if (box.value.trim() !== q) return;  // a newer search is on its way
+    if (!data.results.length) return note('Nothing found.');
+    const list = document.createElement('ul');
+    list.className = 'saved-list';
+    for (const r of data.results) {
+      const li = document.createElement('li');
+      li.append(findLink(r.url && '/read/link/' + r.linkwarden_id, r.title));
+      const meta = document.createElement('span');
+      meta.append([r.host, r.saved_at, r.collection].filter(Boolean).join(' · ') + ' · ',
+        findLink(r.linkwarden_url, 'Linkwarden'));
+      li.append(meta);
+      if (r.excerpt) {
+        const p = document.createElement('p');
+        p.textContent = r.excerpt;
+        li.append(p);
+      }
+      list.append(li);
+    }
+    out.replaceChildren(list);
+    if (!data.semantic) {
+      const p = document.createElement('p');
+      p.className = 'find-note';
+      p.textContent = 'Search by meaning is not available right now: these are word matches only.';
+      out.prepend(p);
+    }
+  } catch (e) { note('The search failed. Try again.'); }
 }
 async function topic(box) {
   box.disabled = true;
@@ -1647,6 +1786,7 @@ main > .meta .chip { background: var(--card); }  /* on the page, not a card */
 .sources { margin: -6px 0 14px; font-size: 13px; color: var(--muted); }
 .sources span + span::before { content: "·"; margin: 0 8px; }
 .sources a { color: inherit; }
+.sources a.walled { background: #E8636A; color: #FFFFFF; text-decoration: none; }  /* CI coral */
 .paywall { margin: 20px 0 0; font-size: 15px; color: var(--muted); }
 .article .lead { font-size: 1.05em; line-height: 1.5; }
 .article .video-info { margin: -4px 0 0; font-size: 0.79em; color: var(--muted); }
